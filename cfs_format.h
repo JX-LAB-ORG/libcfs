@@ -42,6 +42,24 @@
  * 4GB allocation. */
 #define CFS_BLOCK_MAX    (256u << 20)
 
+/* ── Verbatim ("raw") block layout ────────────────────────────
+ * A block stored with CFS_RAW holds its payload as:
+ *
+ *   [12-byte CPEnc header, stride 0xFF][lag byte 0][payload]
+ *   [4-byte whole-block CRC32]           <- part of the CPEnc stream
+ *   [4-byte slice count][count x u32 per-slice CRC32]   <- slice table
+ *
+ * compressed_size in the header counts only through the whole-block CRC, so
+ * an ordinary decoder ignores the slice table.  The table exists because a
+ * 4 KiB read must not have to inflate a whole block to check it: each entry
+ * covers one CFS_SLICE_PIECE of the payload (the last piece is short when
+ * orig_size is not a multiple of it).  A block carries a table exactly when
+ * its compressed_size == 13 + orig_size + 8 + 4*ceil(orig/CFS_SLICE_PIECE);
+ * blocks written before the table existed match 13 + orig_size + 4 and fall
+ * back to a full decode for partial reads. */
+#define CFS_SLICE_PIECE  4096u   /* payload bytes per slice-table entry */
+#define CFS_SLICE_CRC    4u      /* entry size, and the whole-block CRC */
+
 typedef struct {
     char     magic[8];       /* "LIBCFS02" */
     uint16_t version;        /* 3 (2 = legacy, read-only compatible) */

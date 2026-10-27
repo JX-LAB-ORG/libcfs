@@ -736,8 +736,38 @@ static void check_blocks(VCtx *v, const VInode *in, uint32_t idx) {
  * says; a mismatch means the table describes a block that is not the one on
  * disk — the exact shape of the write-path bug that set orig_size before the
  * write landed.  Cheap enough to do without --deep. */
-static void check_block_header(VCtx *v, const VInode *in, uint32_t idx) {
-    const char *nm = in->path ? in->path : "(no path)";
+/* ── Verbatim blocks: the per-4 KiB slice table (--deep only) ────
+ * A raw block stores one CRC32 per 4 KiB of payload after the whole-block
+ * trailer, so a partial read can be checked without reading the block.  This
+ * recomputes every entry from the payload itself — the independent check
+ * that the table still describes the bytes (a slice write updates both, and
+ * a crash between the two writes would otherwise go unnoticed). */
+static void check_slice_table(VCtx *v, uint32_t idx, const char *nm, uint32_t b,
+                              const VBlk *bl, uint32_t orig, uint64_t npiece) {
+    if (!v->deep) return;
+    uint64_t tbase = bl->off + CPENC_HEADER_SIZE + 1 + orig + 4 + 4;
+    uint8_t *piece = malloc(4096);
+    uint8_t tb[4];
+    if (!piece) return;
+    for (uint64_t i = 0; i < npiece; i++) {
+        uint64_t poff = i * 4096;
+        uint32_t plen = orig - (uint32_t)poff < 4096 ? orig - (uint32_t)poff : 4096;
+        if (vpread(v, piece, plen, bl->off + CPENC_HEADER_SIZE + 1 + poff) != 0 ||
+            vpread(v, tb, 4, tbase + i * 4) != 0) break;
+        uint32_t want = (uint32_t)tb[0] | ((uint32_t)tb[1] << 8) |
+                        ((uint32_t)tb[2] << 16) | ((uint32_t)tb[3] << 24);
+        if (cpenc_crc32(piece, plen) != want) {
+            vprob(v, C_HDR, 1, "inode %u \"%s\" block %u: slice %llu of %llu "
+                  "(payload %llu..%llu) fails its slice CRC",
+                  idx, nm, b, (unsigned long long)i, (unsigned long long)npiece,
+                  (unsigned long long)poff, (unsigned long long)(poff + plen));
+            break;      /* one report per block is enough */
+        }
+    }
+    free(piece);
+}
+
+static void check_block_header(VCtx *v, const VInode *in, uint32_t idx) {    const char *nm = in->path ? in->path : "(no path)";
     if (in->mode == CFS_MODE_FLASH) return;   /* raw extent: no CPEnc header */
     for (uint32_t b = 0; b < in->nblk; b++) {
         const VBlk *bl = &in->blk[b];
@@ -763,9 +793,24 @@ static void check_block_header(VCtx *v, const VInode *in, uint32_t idx) {
         if (h[3] != CPENC_STRIDE_HEX && h_orig != bl->orig)
             vprob(v, C_HDR, 1, "inode %u \"%s\" block %u: header original_size=%u, block table says %u",
                   idx, nm, b, (unsigned)h_orig, (unsigned)bl->orig);
-        if ((uint64_t)h_comp + CPENC_HEADER_SIZE != bl->comp)
+        if (h[3] == CPENC_STRIDE_RAW) {
+            /* A verbatim block appends its slice table after the CPEnc
+             * stream, so its stored size is the stream plus 4 (count) plus
+             * 4 per 4 KiB piece.  Blocks written before the table existed
+             * match the stream exactly and stay valid. */
+            uint64_t stream = (uint64_t)h_comp + CPENC_HEADER_SIZE;
+            uint64_t npiece = (h_orig + 4095u) / 4096u;
+            uint64_t with_table = stream + 4 + npiece * 4;
+            if (bl->comp != stream && bl->comp != with_table)
+                vprob(v, C_HDR, 1, "inode %u \"%s\" block %u: header compressed_size=%u (%s), block table says %u",
+                      idx, nm, b, (unsigned)h_comp,
+                      bl->comp == with_table ? "with slice table" : "without", (unsigned)bl->comp);
+            else if (bl->comp == with_table)
+                check_slice_table(v, idx, nm, b, bl, h_orig, npiece);
+        } else if ((uint64_t)h_comp + CPENC_HEADER_SIZE != bl->comp) {
             vprob(v, C_HDR, 1, "inode %u \"%s\" block %u: header compressed_size=%u, block table says %u",
                   idx, nm, b, (unsigned)h_comp, (unsigned)bl->comp);
+        }
     }
 }
 

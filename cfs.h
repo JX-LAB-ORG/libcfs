@@ -19,7 +19,11 @@ extern "C" {
 #define CFS_RDONLY  0x01
 #define CFS_RDWR    0x02
 #define CFS_CREATE  0x04
-#define CFS_RAW     0x08   /* store data uncompressed (RAW passthrough) */
+#define CFS_RAW     0x08   /* store data uncompressed (RAW passthrough); enabled
+                            * by cfs_set_raw() or at build time (mkfs --raw)
+                            * and persisted in the superblock.  Raw blocks
+                            * serve reads and writes at slice granularity —
+                            * see the README. */
 
 /* ─── Error codes ──────────────────────────────────────────── */
 /* cfs_block_write() returns this when the write would land past the device

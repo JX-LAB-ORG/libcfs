@@ -405,25 +405,184 @@ int cfs_set_raw(CFS *c) {
  * with CPENC_VERSION 8 the trailer is part of compressed_size (everything
  * after the header), and the CRC is over the original bytes — which for RAW
  * is the payload itself. */
+/* Slice checksums for verbatim blocks.
+ *
+ * A 4 KiB read of a raw block costs one 4 KiB pread, but the block's only
+ * checksum covers the whole block — checking it would mean reading the block
+ * back, which is exactly the cost slice access exists to avoid.  So a raw
+ * block also carries one CRC32 per SLICE_PIECE bytes of payload, in a table
+ * after the whole-block trailer:
+ *
+ *   [12-byte CPEnc header][lag][data][4-byte whole-block CRC][u32 count]
+ *   [count x 4-byte slice CRC]                      <- the slice table
+ *
+ * The table is outside the CPEnc stream: compressed_size still counts only
+ * everything up to and including the whole-block CRC, so an ordinary decoder
+ * ignores it and older containers (no table) stay readable — their slices
+ * fall back to a full-block decode, which verifies.
+ *
+ * Layout rule: a block IS slice-checked iff comp_size == 12 + 1 + orig + 8 +
+ * 4*npieces.  That single equality (plus the header agreeing with the block
+ * table) is what SELECT_RAW_PROBE / the writers below key on, so a block
+ * written today and a block written before the table are told apart by the
+ * bytes, never by a version bump. */
+#define SLICE_PIECE CFS_SLICE_PIECE
+#define SLICE_HDR   (CPENC_HEADER_SIZE + 1)      /* header + lag byte */
+#define SLICE_TAIL  CFS_SLICE_CRC                /* whole-block v8 CRC */
+
+static uint32_t slice_n(uint32_t orig) {
+    return (orig + SLICE_PIECE - 1) / SLICE_PIECE;
+}
+/* Stored size of a raw block carrying the slice table. */
+static size_t raw_block_size(uint32_t orig) {
+    return (size_t)SLICE_HDR + orig + SLICE_TAIL + 4 + (size_t)slice_n(orig) * 4;
+}
+
+/* Fill a slice table from in-memory payload bytes. */
+static void slice_fill(const uint8_t *data, uint32_t orig, uint8_t *tab) {
+    uint32_t n = slice_n(orig);
+    for (uint32_t i = 0; i < n; i++) {
+        uint32_t off = i * SLICE_PIECE;
+        uint32_t len = orig - off < SLICE_PIECE ? orig - off : SLICE_PIECE;
+        uint32_t c = cpenc_crc32(data + off, len);
+        memcpy(tab + (size_t)i * 4, &c, 4);
+    }
+}
+
 static uint8_t *raw_block_build(const void *data, size_t len, size_t *out_len) {
-    size_t cl = CPENC_HEADER_SIZE + 1 + len + 4;
+    uint32_t orig = (uint32_t)len;
+    uint32_t n = slice_n(orig);
+    size_t cl = raw_block_size(orig);
     uint8_t *b = malloc(cl);
     if (!b) return NULL;
     CPEncHeader *h = (CPEncHeader *)b;
     memset(h, 0, CPENC_HEADER_SIZE);
     h->magic = CPENC_MAGIC; h->version = CPENC_VERSION;
     h->stride = CPENC_STRIDE_RAW;
-    h->original_size = (uint32_t)len;
-    h->compressed_size = (uint32_t)(1 + len + 4);
+    h->original_size = orig;
+    /* Only the CPEnc stream, not the slice table (see the layout rule). */
+    h->compressed_size = (uint32_t)(1 + orig + SLICE_TAIL);
     b[CPENC_HEADER_SIZE] = CPENC_LAG_NONE;
-    if (len) memcpy(b + CPENC_HEADER_SIZE + 1, data, len);
-    uint32_t crc = cpenc_crc32(data, len);
-    b[cl - 4] = (uint8_t)(crc & 0xFF);
-    b[cl - 3] = (uint8_t)((crc >> 8) & 0xFF);
-    b[cl - 2] = (uint8_t)((crc >> 16) & 0xFF);
-    b[cl - 1] = (uint8_t)((crc >> 24) & 0xFF);
+    if (len) memcpy(b + SLICE_HDR, data, len);
+    {
+        const uint8_t *p = (const uint8_t *)data;
+        uint32_t crc = cpenc_crc32(p, len);
+        uint8_t *t = b + SLICE_HDR + orig;
+        memcpy(t, &crc, 4);
+        uint8_t *cnt = t + SLICE_TAIL;
+        memcpy(cnt, &n, 4);
+        slice_fill(p, orig, cnt + 4);
+    }
     *out_len = cl;
     return b;
+}
+
+/* ── Verbatim ("raw") blocks: slice-level access ──────────────────
+ * Layout and the slice table are described above raw_block_build().  This
+ * asks the block's own header — not the handle's CFS_RAW flag, which says
+ * what *new* writes will do — whether that layout applies.
+ *
+ * Returns 0 when slice access is valid, 1 otherwise (decode the block the
+ * ordinary way), and reports through `table` whether the slice table is
+ * present (1) or the block predates it (0).  A header that cannot be read,
+ * or that disagrees with the block table, is "not raw": the decode path
+ * judges the block. */
+static int block_raw_probe(CFS *c, const CfsBlock *b, int *table) {
+    if (table) *table = 0;
+    if (b->comp_size < SLICE_HDR) return 1;
+    uint8_t hdr[SLICE_HDR];
+    if (pread(c->fd, hdr, sizeof hdr, (off_t)b->offset) != (ssize_t)sizeof hdr)
+        return 1;
+    CPEncHeader h;
+    memcpy(&h, hdr, CPENC_HEADER_SIZE);
+    if (h.magic != CPENC_MAGIC || h.version < 3) return 1;
+    if (h.stride != CPENC_STRIDE_RAW) return 1;
+    if (h.original_size != b->orig_size) return 1;
+    if (hdr[CPENC_HEADER_SIZE] != CPENC_LAG_NONE) return 1;
+    size_t stream = (size_t)SLICE_HDR + b->orig_size + SLICE_TAIL;
+    if (h.version >= 8 && b->comp_size == stream) { /* pre-table raw block */
+        if (table) *table = 0;
+        return 0;
+    }
+    if (b->comp_size == raw_block_size(b->orig_size)) {
+        if (table) *table = 1;
+        return 0;
+    }
+    return 1;
+}
+
+/* ── Slice access for verbatim blocks ─────────────────────────────
+ * A read of [off, off+len) inside a raw block is served by reading only the
+ * 4 KiB pieces it touches (plus the partial pieces at each end) and checking
+ * each of those pieces against its own table entry.  No whole-block read, no
+ * decode, no whole-block CRC. */
+#define SLICE_ALIGN_UP(x)   (((x) + SLICE_PIECE - 1) / SLICE_PIECE * SLICE_PIECE)
+
+/* Read and verify the piece span covering [off, off+len) into a fresh
+ * buffer.  Returns the buffer (caller frees) or NULL on I/O error or a
+ * checksum mismatch (errno = EIO).  *span_off receives the payload offset
+ * the buffer starts at. */
+static uint8_t *slice_read_checked(CFS *c, const CfsBlock *b, uint64_t off,
+                                   size_t len, uint32_t *span_off) {
+    uint32_t n = slice_n(b->orig_size);
+    uint32_t first = (uint32_t)(off / SLICE_PIECE);
+    uint32_t last = (uint32_t)((off + len - 1) / SLICE_PIECE);
+    if (last >= n) { errno = EIO; return NULL; }   /* table cannot cover it */
+    uint32_t pbeg = first * SLICE_PIECE;
+    uint32_t pend = (last + 1) * SLICE_PIECE;
+    if (pend > b->orig_size) pend = b->orig_size;
+    size_t span = pend - pbeg;
+    uint8_t *buf = malloc(span);
+    if (!buf) return NULL;
+    if (pread(c->fd, buf, span, (off_t)(b->offset + SLICE_HDR + pbeg)) != (ssize_t)span) {
+        free(buf); return NULL;
+    }
+    /* Verify every piece the span touches — that is the "small-range hash"
+     * rule: the cost follows the request, not the block. */
+    size_t tbase = (size_t)b->offset + SLICE_HDR + b->orig_size + SLICE_TAIL + 4;
+    for (uint32_t i = first; i <= last; i++) {
+        uint32_t poff = i * SLICE_PIECE;
+        uint32_t plen = b->orig_size - poff < SLICE_PIECE
+                        ? b->orig_size - poff : SLICE_PIECE;
+        uint8_t tb[4];
+        if (pread(c->fd, tb, 4, (off_t)(tbase + (size_t)i * 4)) != 4) {
+            free(buf); return NULL;
+        }
+        uint32_t w = (uint32_t)tb[0] | ((uint32_t)tb[1] << 8) |
+                     ((uint32_t)tb[2] << 16) | ((uint32_t)tb[3] << 24);
+        if (cpenc_crc32(buf + (poff - pbeg), plen) != w) {
+            free(buf); errno = EIO; return NULL;
+        }
+    }
+    *span_off = pbeg;
+    return buf;
+}
+
+/* After data bytes were written into [off, off+len) of a raw block, refresh
+ * the table entries of every piece that range touched.  Only those pieces
+ * are read back, so a 4 KiB write costs one 4 KiB read and a few 4-byte
+ * writes regardless of the block size. */
+static int slice_update_table(CFS *c, const CfsBlock *b, uint64_t off, size_t len) {
+    uint32_t n = slice_n(b->orig_size);
+    uint32_t first = (uint32_t)(off / SLICE_PIECE);
+    uint32_t last = (uint32_t)((off + len - 1) / SLICE_PIECE);
+    if (last >= n) return -1;
+    size_t tbase = (size_t)b->offset + SLICE_HDR + b->orig_size + SLICE_TAIL + 4;
+    for (uint32_t i = first; i <= last; i++) {
+        uint32_t poff = i * SLICE_PIECE;
+        uint32_t plen = b->orig_size - poff < SLICE_PIECE
+                        ? b->orig_size - poff : SLICE_PIECE;
+        uint8_t *piece = malloc(plen);
+        if (!piece) return -1;
+        if (pread(c->fd, piece, plen, (off_t)(b->offset + SLICE_HDR + poff))
+            != (ssize_t)plen) { free(piece); return -1; }
+        uint32_t v = cpenc_crc32(piece, plen);
+        free(piece);
+        uint8_t tb[4] = { (uint8_t)v, (uint8_t)(v >> 8),
+                          (uint8_t)(v >> 16), (uint8_t)(v >> 24) };
+        if (cfs_pw(c, tb, 4, (off_t)(tbase + (size_t)i * 4)) != 4) return -1;
+    }
+    return 0;
 }
 
 int cfs_add_file(CFS *c, const char *vpath, const void *buf, size_t size) {
@@ -681,7 +840,14 @@ CFS *cfs_open(const char *path, int flags) {
                 if (rd16(hb) != CPENC_MAGIC) goto fail;
                 if (hb[2] < 1 || hb[2] > CPENC_VERSION) goto fail;
                 if (hb[3] != CPENC_STRIDE_HEX && rd32(hb + 4) != bl->orig_size) goto fail;
-                if ((uint64_t)rd32(hb + 8) + CPENC_HEADER_SIZE != bl->comp_size) goto fail;
+                /* A verbatim block appends its slice table after the CPEnc
+                 * stream, so its stored size is the stream plus the table;
+                 * every other block must match the header exactly. */
+                if (hb[3] == CPENC_STRIDE_RAW) {
+                    size_t stream = (size_t)rd32(hb + 8) + CPENC_HEADER_SIZE;
+                    if (bl->comp_size != stream &&
+                        bl->comp_size != raw_block_size(bl->orig_size)) goto fail;
+                } else if ((uint64_t)rd32(hb + 8) + CPENC_HEADER_SIZE != bl->comp_size) goto fail;
             }
             if ((uint64_t)bl->offset + bl->comp_size > c->append_off)
                 c->append_off = (uint64_t)bl->offset + bl->comp_size;
@@ -828,6 +994,32 @@ ssize_t cfs_read(CFS *c,const char *path,void *buf,size_t size,off_t offset){
             if (cs == 0 || os > CFS_BLOCK_MAX || fsz < 0 ||
                 (uint64_t)e->raw.blocks[b].offset + cs > (uint64_t)fsz)
                 return (ssize_t)total > 0 ? (ssize_t)total : -1;
+        }
+        /* Verbatim block and this read does not cover it whole: read only
+         * the pieces the request touches and check each against its own
+         * table entry.  A read that does cover the block whole falls through
+         * to the decode path, which verifies the whole-block CRC. */
+        {
+            uint32_t osz = e->raw.blocks[b].orig_size;
+            int table = 0;
+            if ((ob != 0 || nl != (size_t)osz) &&
+                block_raw_probe(c, &e->raw.blocks[b], &table) == 0) {
+                const CfsBlock *bl = &e->raw.blocks[b];
+                if (table) {
+                    uint32_t span_off = 0;
+                    uint8_t *piece = slice_read_checked(c, bl, ob, nl, &span_off);
+                    if (!piece)
+                        return (ssize_t)total > 0 ? (ssize_t)total : -1;
+                    memcpy((uint8_t*)buf + total, piece + (ob - span_off), nl);
+                    free(piece);
+                } else if (pread(c->fd, (uint8_t*)buf + total, nl,
+                                 (off_t)(bl->offset + SLICE_HDR + ob)) != (ssize_t)nl) {
+                    return (ssize_t)total > 0 ? (ssize_t)total : -1;
+                }
+                total += nl; rem -= nl;
+                offset = (off_t)blk_end; cur_off = blk_end;
+                continue;
+            }
         }
         uint8_t *comp=malloc(e->raw.blocks[b].comp_size),*dec=malloc(e->raw.blocks[b].orig_size);
         if(!comp||!dec){free(comp);free(dec);return(ssize_t)total>0?(ssize_t)total:-1;}
@@ -1810,9 +2002,56 @@ static int block_patch(CFS *c, InodeEntry *e, uint32_t b, const uint8_t *src,
     uint64_t bo = block_blk_start(e, b);
     size_t clen = (size_t)(pe - po);
 
+    /* Ask the block's own header what it is: the CFS_RAW handle flag only
+     * says how new writes will be stored, so a compressed block can sit in a
+     * container opened raw (and vice versa). */
+    int has_table = 0;
+    int raw = block_raw_probe(c, blk, &has_table);
+
+    /* Verbatim block that keeps its size: write the slice in place, then
+     * bring both checksums up to date — each costs the slice, not the block:
+     *   - the whole-block CRC moves by the delta formula (affine CRC), so a
+     *     full-block read still verifies;
+     *   - the slice-table entries of the pieces the write touched are
+     *     recomputed from those pieces alone, so a slice read still verifies.
+     * Growing a block (ext) keeps the decode path below. */
+    if (raw == 0 && ext == 0 && clen > 0) {
+        size_t doff = (size_t)(po - bo);
+        const uint8_t *nw = src + (size_t)(po - w0);
+        uint8_t *old = malloc(clen);
+        uint32_t nv = 0;
+        if (!old) return -1;
+        if (pread(c->fd, old, clen, (off_t)(blk->offset + SLICE_HDR + doff))
+            != (ssize_t)clen) { free(old); return -1; }
+        {
+            /* whole-block CRC trailer, straight after the payload */
+            uint8_t cb[4];
+            if (pread(c->fd, cb, 4, (off_t)(blk->offset + SLICE_HDR + olen)) != 4) {
+                free(old); return -1;
+            }
+            uint32_t oc = (uint32_t)cb[0] | ((uint32_t)cb[1] << 8) |
+                          ((uint32_t)cb[2] << 16) | ((uint32_t)cb[3] << 24);
+            if (cpenc_crc32_patch(oc, &nv, old, nw, clen, doff, olen) != 0) {
+                free(old); return -1;
+            }
+        }
+        free(old);
+        if (cfs_pw(c, nw, clen, (off_t)(blk->offset + SLICE_HDR + doff)) != (ssize_t)clen)
+            return -1;
+        {
+            uint8_t cb[4] = { (uint8_t)nv, (uint8_t)(nv >> 8),
+                              (uint8_t)(nv >> 16), (uint8_t)(nv >> 24) };
+            if (cfs_pw(c, cb, 4, (off_t)(blk->offset + SLICE_HDR + olen)) != 4)
+                return -1;
+        }
+        if (has_table && slice_update_table(c, blk, doff, clen) != 0)
+            return -1;
+        return 0;
+    }
+
     uint8_t *dec = malloc(nolen);
     if (!dec) return -1;
-    if (c->flags & CFS_RAW) {
+    if (raw == 0) {
         /* On-disk RAW payload = 12-byte header + 1 lag byte + data.  Read it
          * into a buffer sized for the *stored* payload: reading comp_size
          * bytes into a dec buffer sized for the uncompressed length wrote one
@@ -1823,13 +2062,13 @@ static int block_patch(CFS *c, InodeEntry *e, uint32_t b, const uint8_t *src,
          * recomputing it, and accept exactly those two shapes. */
         size_t need = blk->comp_size;
         size_t base = CPENC_HEADER_SIZE + 1 + olen;
-        if (need != base && need != base + 4) { free(dec); return -1; }
+        if (need < base || need > raw_block_size(olen)) { free(dec); return -1; }
         uint8_t *comp = malloc(need);
         if (!comp) { free(dec); return -1; }
         if (pread(c->fd, comp, need, (off_t)blk->offset) != (ssize_t)need) {
             free(comp); free(dec); return -1;
         }
-        memcpy(dec, comp + CPENC_HEADER_SIZE + 1, olen);
+        memcpy(dec, comp + SLICE_HDR, olen);
         free(comp);
     } else {
         uint8_t *comp = malloc(blk->comp_size);
@@ -1868,10 +2107,11 @@ static int block_patch(CFS *c, InodeEntry *e, uint32_t b, const uint8_t *src,
         uint8_t *nc = raw_block_build(dec, olen, &nclen);
         free(dec);
         if (!nc) return -1;
-        /* In place only if it still fits: a block written before v8 carries no
-         * CRC trailer, so the rebuilt payload is four bytes larger and would
-         * run into whatever follows.  Otherwise queue it as an appended block,
-         * the same way a grown compressed payload is handled. */
+        /* In place only if it still fits.  A block written before the slice
+         * table is smaller than the rebuilt one, and growing it in place would
+         * run into whatever follows, so that case is queued as an appended
+         * block the same way a grown compressed payload is — which also
+         * upgrades the block to the slice-checked layout. */
         if (nclen > blk->comp_size) {
             pend_data[*np] = nc; pend_idx[*np] = b; pend_orig[*np] = nolen;
             pend_cl[*np] = nclen; (*np)++;

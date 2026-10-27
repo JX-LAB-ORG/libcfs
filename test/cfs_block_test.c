@@ -1,9 +1,12 @@
 #include "../cfs.h"
 #include "../cfs_format.h"
+#include "../cfs_internal.h"
+#include "../libcpool/cpenc.h"
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
 #include <unistd.h>
+#include <fcntl.h>
 
 static int failed = 0;
 #define CHK(c,m) do{if(!(c)){failed++;fprintf(stderr,"  FAIL: %s\n",m);}else{fprintf(stderr,"  OK %s\n",m);}}while(0)
@@ -348,8 +351,119 @@ static void test_physical_quota(void) {
     unlink(PATH);
 }
 
+/* ── Test: a slice patch keeps the whole-block CRC valid ── */
+static void test_crc_patch(void) {
+    printf("[t?] incremental crc patch\n");
+    size_t n = 8u << 20, cap = 65536;
+    uint8_t *b = malloc(n), *old = malloc(cap);
+    uint64_t x = 0x9E3779B97F4A7C15ull;
+    for (size_t i = 0; i < n; i++) { x ^= x << 13; x ^= x >> 7; x ^= x << 17; b[i] = (uint8_t)x; }
+    static const size_t lens[] = {512, 4096, 16384, 65536};
+    for (int t = 0; t < 8; t++) {
+        size_t nl = lens[t % 4];
+        uint64_t off = ((x >> 11) % ((n - nl) / 4096)) * 4096;
+        if (t == 7) off = 0;
+        memcpy(old, b + off, nl);
+        uint32_t oc = cpenc_crc32(b, n);
+        for (size_t i = 0; i < nl; i++) { x ^= x << 13; x ^= x >> 7; x ^= x << 17; b[off + i] = (uint8_t)x; }
+        uint32_t want = cpenc_crc32(b, n), got = 0;
+        CHK(cpenc_crc32_patch(oc, &got, old, b + off, nl, off, n) == 0 && got == want,
+            "incremental crc equals a full recompute");
+    }
+    free(b); free(old);
+}
+
+/* Offset of a block's stored payload inside the container file. */
+static uint64_t block_offset(CFS *c, const char *entry, uint32_t b) {
+    for (uint32_t i = 0; i < c->inode_count; i++)
+        if (c->inodes[i].path && !strcmp(c->inodes[i].path, entry) &&
+            b < c->inodes[i].raw.block_count)
+            return c->inodes[i].raw.blocks[b].offset;
+    return 0;
+}
+
+/* ── Test: verbatim blocks serve slices without inflating the block ── */
+static void test_raw_slice(void) {
+    printf("[t?] raw block slice I/O\n");
+    unlink(PATH);
+    CFS *c = cfs_create(PATH);
+    CHK(c != NULL, "create");
+    if (!c) return;
+    CHK(cfs_set_raw(c) == 0, "set raw policy");
+    CHK(cfs_block_resize(c, 16ULL << 20) == 0, "resize 16MB");
+    cfs_close(c);
+
+    c = cfs_open(PATH, CFS_RDWR | CFS_RAW);
+    CHK(c != NULL, "open RAW");
+    if (!c) return;
+    size_t N = 8u << 20;
+    uint8_t *img = malloc(N), *back = malloc(N);
+    if (!img || !back) { cfs_close(c); return; }
+    for (size_t i = 0; i < N; i++) img[i] = (uint8_t)(i * 7 + 3);
+    CHK(cfs_block_write(c, img, N, 0) == 0, "write one 8MB block");
+    CHK(cfs_block_read(c, back, N, 0) == (ssize_t)N && !memcmp(back, img, N),
+        "full read verifies the block crc");
+
+    uint8_t p[4096];
+    for (int i = 0; i < 4096; i++) p[i] = (uint8_t)(i ^ 0x5A);
+    CHK(cfs_block_write(c, p, 4096, 4ULL << 20) == 0, "patch 4K @4MB");
+    memcpy(img + (4ULL << 20), p, 4096);
+    CHK(cfs_block_read(c, back, N, 0) == (ssize_t)N && !memcmp(back, img, N),
+        "full read verifies the incremental crc");
+    CHK(cfs_block_read(c, back, 4096, 4ULL << 20) == 4096 && !memcmp(back, p, 4096),
+        "slice read sees the patch");
+
+    uint64_t boff = block_offset(c, "@block", 0);
+    CHK(boff != 0, "block offset known");
+    int fd = open(PATH, O_RDWR);
+    uint8_t orig = 0, bad = 0;
+    uint64_t corrupt_at = boff + 13 + 100;      /* in piece 0 */
+    CHK(fd >= 0 && pread(fd, &orig, 1, (off_t)corrupt_at) == 1, "snapshot payload byte");
+    bad = (uint8_t)(orig ^ 0xFF);
+    CHK(pwrite(fd, &bad, 1, (off_t)corrupt_at) == 1, "corrupt payload byte");
+    CHK(cfs_block_read(c, back, 4096, 0) == -1,
+        "slice read catches a corrupt piece");
+    CHK(cfs_block_read(c, back, 4096, 1ULL << 20) == 4096,
+        "a slice in a healthy piece still reads");
+    CHK(cfs_block_read(c, back, N, 0) == -1, "full read catches the bad crc");
+    CHK(pwrite(fd, &orig, 1, (off_t)corrupt_at) == 1, "restore payload byte");
+    close(fd);
+    CHK(cfs_block_read(c, back, N, 0) == (ssize_t)N && !memcmp(back, img, N),
+        "full read healthy again");
+
+    /* A slice write must fix up its own piece's entry, and leave the rest
+     * of the block readable — including pieces the write did not touch. */
+    CHK(cfs_block_write(c, p, 4096, 4ULL << 20) == 0, "rewrite 4K @4MB");
+    CHK(cfs_block_read(c, back, 4096, 4ULL << 20) == 4096 && !memcmp(back, p, 4096),
+        "rewritten slice verifies");
+    CHK(cfs_block_read(c, back, 4096, 0) == 4096 && !memcmp(back, img, 4096),
+        "untouched slice still verifies after a write elsewhere");
+    CHK(cfs_block_read(c, back, N, 0) == (ssize_t)N && !memcmp(back, img, N),
+        "full read verifies after slice writes");
+
+    CHK(cfs_block_write(c, p, 4096, 0) == 0, "patch first 4K");
+    memcpy(img, p, 4096);
+    CHK(cfs_block_write(c, p, 4096, N - 4096) == 0, "patch last 4K");
+    memcpy(img + N - 4096, p, 4096);
+    CHK(cfs_block_read(c, back, N, 0) == (ssize_t)N && !memcmp(back, img, N),
+        "full read after edge patches");
+    cfs_close(c);
+
+    c = cfs_open(PATH, CFS_RDONLY);
+    CHK(c != NULL, "reopen");
+    if (c) {
+        CHK(cfs_block_read(c, back, N, 0) == (ssize_t)N && !memcmp(back, img, N),
+            "full read after reopen");
+        cfs_close(c);
+    }
+    free(img); free(back);
+    unlink(PATH);
+}
+
 int main(void) {
     test_cpenc_diag();
+    test_crc_patch();
+    test_raw_slice();
     test_shrink_regression();
     test_sparse_writes();
     test_patch_and_cross();

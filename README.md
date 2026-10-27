@@ -15,6 +15,15 @@
   slot that is not live — the live table is never overwritten. Ordinary
   files are split at 64MB; the `@block` virtual block device splits at 8MB,
   which caps the decompress-modify-recompress cost of a random write.
+- **Raw blocks are checksummed per 4 KiB slice.** A container built with
+  `CFS_RAW` (`cfs-tool mkfs ... --raw`, or `cfs_set_raw()` on a handle)
+  stores each block verbatim — `header + lag + data + whole-block CRC` — and
+  appends a table of one CRC32 per 4 KiB of payload. A 4 KiB read is one
+  4 KiB `pread` plus its own slice check; a 4 KiB write is one 4 KiB `pwrite`
+  and a few 4-byte table updates, with the whole-block CRC carried forward
+  by the delta (CRC32 is affine, so no block read-back is needed). A read
+  that covers a block whole still verifies the whole-block CRC, which is
+  what `verify --deep` reports on. This is the mode a guest disk wants.
 - **The container is a virtual disk.** `@block` carries a standard partition
   table; format it with the built-in formatters or any external tool and the
   filesystem inside owns permissions, ownership and timestamps. Files stored

@@ -93,6 +93,26 @@ Use this when the data is already compressed or incompressible and you want
 the cycles back. The choice is recorded in the superblock and honoured by
 every reader, including the hooks.
 
+Raw blocks are also what makes random I/O cheap. Each block stores its bytes
+verbatim (`header + lag + data + CRC`) followed by a table of one CRC32 per
+4 KiB of payload, so:
+
+- a 4 KiB read is one 4 KiB `pread` and checks just the slices it touched;
+- a 4 KiB write is one 4 KiB `pwrite`, a 4-byte table update per touched
+  slice, and an incremental update of the whole-block CRC (no read-back);
+- a read covering the whole block goes through the decoder and verifies the
+  whole-block CRC, which is also what `cfs-tool verify --deep` checks.
+
+Blocks written before the slice table existed stay readable: they simply fall
+back to a full decode for partial reads. The policy is a property of the
+container, set at build time or by `cfs_set_raw()` on an open handle (note:
+`cfs_open()`'s flags are access modes; a `CFS_RAW` bit passed there is not a
+storage request):
+
+```sh
+./cfs-tool mkfs ext4 256M disk.cfs --raw    # a guest disk that is slice-fast
+```
+
 ---
 
 ## 4. A disk inside a container
