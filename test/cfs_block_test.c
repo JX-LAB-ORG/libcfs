@@ -460,10 +460,57 @@ static void test_raw_slice(void) {
     unlink(PATH);
 }
 
+/* ── Test: a compressed block serves a range from its own segments ── */
+static void test_compressed_slice(void) {
+    printf("[t?] compressed block range reads\n");
+    unlink(PATH);
+    CFS *c = cfs_create(PATH);            /* default policy: compressed */
+    CHK(c != NULL, "create");
+    if (!c) return;
+    CHK(cfs_block_resize(c, 16ULL << 20) == 0, "resize 16MB");
+    size_t N = 8u << 20;
+    uint8_t *img = malloc(N), *back = malloc(N), *part = malloc(N);
+    if (!img || !back || !part) { cfs_close(c); return; }
+    /* Text-shaped so the encoder segments it (SEG), which is the case this
+     * path exists for; a random block would take RAW and use the verbatim
+     * reader instead. */
+    for (size_t i = 0; i < N; i++) img[i] = (uint8_t)("the quick brown fox jumps over the lazy dog "[ (i / 3) % 44]);
+    CHK(cfs_block_write(c, img, N, 0) == 0, "write one 8MB compressed block");
+    CHK(cfs_block_read(c, back, N, 0) == (ssize_t)N && !memcmp(back, img, N),
+        "full read still verifies the block");
+
+    int bad = 0;
+    for (size_t off = 0; off + 4096 <= N; off += (256u << 10)) {
+        memset(part, 0, 4096);
+        if (cfs_block_read(c, part, 4096, (off_t)off) != 4096 ||
+            memcmp(part, img + off, 4096)) { bad = 1; printf("  bad 4K @%zu\n", off); }
+    }
+    CHK(!bad, "4K reads at segment boundaries match the source");
+    /* Unaligned and single-byte, plus the last byte of the block. */
+    CHK(cfs_block_read(c, part, 1000, 4095) == 1000 && !memcmp(part, img + 4095, 1000),
+        "unaligned read across a segment edge");
+    CHK(cfs_block_read(c, part, 1, (off_t)(N - 1)) == 1 && part[0] == img[N - 1],
+        "last byte of the block");
+    CHK(cfs_block_read(c, part, 3 * 4096, (off_t)(N - 3 * 4096)) == 3 * 4096 &&
+        !memcmp(part, img + N - 3 * 4096, 3 * 4096), "tail read");
+    cfs_close(c);
+
+    c = cfs_open(PATH, CFS_RDONLY);
+    CHK(c != NULL, "reopen");
+    if (c) {
+        CHK(cfs_block_read(c, part, 4096, (off_t)(N / 2)) == 4096 &&
+            !memcmp(part, img + N / 2, 4096), "4K read after reopen");
+        cfs_close(c);
+    }
+    free(img); free(back); free(part);
+    unlink(PATH);
+}
+
 int main(void) {
     test_cpenc_diag();
     test_crc_patch();
     test_raw_slice();
+    test_compressed_slice();
     test_shrink_regression();
     test_sparse_writes();
     test_patch_and_cross();

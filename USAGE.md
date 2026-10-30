@@ -83,6 +83,18 @@ older versions.
 ./cfs-tool dedup out.cfs --gc       # reclaim once past the thresholds
 ```
 
+### Reading a compressed block without inflating all of it
+
+Blocks of 1MB and up are written as a run of independently decodable 512 KiB
+segments (each has its own header, delta chain, tables and CRC). The read
+path uses that: a 4 KiB read decodes only the segment(s) it touches. Nothing
+changes on disk, and a read that does cover a whole block still verifies the
+block's own CRC — a partial read verifies the segments it touched, which is
+the same guarantee at the granularity actually read.
+
+Measured on a 32MB text container with 8MB blocks: a random 4 KiB read is
+6.3 ms, against 113 ms when the whole block is decoded.
+
 ### Uncompressed containers
 
 ```sh

@@ -1021,15 +1021,26 @@ ssize_t cfs_read(CFS *c,const char *path,void *buf,size_t size,off_t offset){
                 continue;
             }
         }
-        uint8_t *comp=malloc(e->raw.blocks[b].comp_size),*dec=malloc(e->raw.blocks[b].orig_size);
-        if(!comp||!dec){free(comp);free(dec);return(ssize_t)total>0?(ssize_t)total:-1;}
-        size_t dl=e->raw.blocks[b].orig_size;
-        if(pread(c->fd,comp,e->raw.blocks[b].comp_size,(off_t)e->raw.blocks[b].offset)!=(ssize_t)e->raw.blocks[b].comp_size||
-           cpenc_decompress(comp,e->raw.blocks[b].comp_size,dec,&dl)!=0||dl!=e->raw.blocks[b].orig_size)
-           {free(comp);free(dec);return(ssize_t)total>0?(ssize_t)total:-1;}
-        memcpy((uint8_t*)buf+total,dec+ob,nl);total+=nl;rem-=nl;
+        /* Compressed block.  A SEG block is a run of independently decodable
+         * 512 KiB segments, so decode only the segments this request touches
+         * instead of inflating the whole block: the caller pays for the slice
+         * rather than the block.  Other strides decode whole and the range is
+         * copied out — same result, and a whole-block read still verifies the
+         * block's own CRC. */
+        {
+            const CfsBlock *bl = &e->raw.blocks[b];
+            uint8_t *comp = malloc(bl->comp_size);
+            if (!comp) return (ssize_t)total > 0 ? (ssize_t)total : -1;
+            if (pread(c->fd, comp, bl->comp_size, (off_t)bl->offset) != (ssize_t)bl->comp_size ||
+                cpenc_decompress_range(comp, bl->comp_size, (uint8_t*)buf + total, nl,
+                                       bl->orig_size, (size_t)ob, nl) != 0) {
+                free(comp);
+                return (ssize_t)total > 0 ? (ssize_t)total : -1;
+            }
+            free(comp);
+        }
+        total+=nl;rem-=nl;
         offset=(off_t)blk_end; cur_off=blk_end;
-        free(comp);free(dec);
     }
     /* Trailing hole after last block? Zero-fill. */
     if(rem>0){memset((uint8_t*)buf+total,0,rem);total+=rem;}
