@@ -1189,31 +1189,42 @@ int cfs_write(CFS *c, const char *path, const void *buf, size_t size) {
         }
     }
 
-    /* Allocate or reuse inode entry */
+    /* Allocate or reuse inode entry.  An overwrite is about to discard the
+     * entry's old path and block table, so keep them until the write has
+     * actually landed: a failure here used to free the path and leave the
+     * entry pointing at it, and the next sync memcpy's path_len bytes from
+     * that pointer while lu() strcmp's it (ENOSPC is an ordinary condition,
+     * not a corner case).  Restoring the old entry keeps the file that was
+     * already there instead of dropping it from the table. */
+    char *old_path = NULL;
+    CfsInode old_raw;
+    memset(&old_raw, 0, sizeof old_raw);
+    if (!is_new) { old_path = e->path; old_raw = e->raw; }
+
     if (is_new) {
         InodeEntry *na = realloc(c->inodes, (c->inode_count + 1) * sizeof(InodeEntry));
         if (!na) { ok = 0; }
         else { c->inodes = na; e = &c->inodes[c->inode_count]; c->inode_count++; }
-    } else {
-        free(e->path);
     }
     if (!ok) {
         for (uint32_t b = 0; b < n_blocks; b++) free(blks[b].data);
         free(blks); return -1;
     }
-    if (!is_new) free(e->raw.blocks);   /* overwrite: release old table */
     memset(e, 0, sizeof(*e));
     if (inode_grow_blocks(e, n_blocks) != 0) {
         for (uint32_t b = 0; b < n_blocks; b++) free(blks[b].data);
         free(blks);
-        if (is_new) c->inode_count--;
+        if (!is_new) { e->path = old_path; e->raw = old_raw; }
+        else c->inode_count--;
         return -1;
     }
     e->path = strdup(path);
     if (!e->path) {
         for (uint32_t b = 0; b < n_blocks; b++) free(blks[b].data);
         free(blks);
-        if (is_new) c->inode_count--;
+        inode_clear_blocks(e);
+        if (!is_new) { e->path = old_path; e->raw = old_raw; }
+        else c->inode_count--;
         return -1;
     }
 
@@ -1235,9 +1246,13 @@ int cfs_write(CFS *c, const char *path, const void *buf, size_t size) {
 
     if (!ok) {
         free(e->path);
-        if (is_new) c->inode_count--;
+        inode_clear_blocks(e);
+        if (!is_new) { e->path = old_path; e->raw = old_raw; }
+        else c->inode_count--;
         return -1;
     }
+    free(old_path);
+    free(old_raw.blocks);
 
     /* Advance the append cursor past the blocks just written.  cfs_sync()
      * flushes pending @store bytes *before* it writes the inode table, and it
