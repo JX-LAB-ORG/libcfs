@@ -23,6 +23,17 @@ static int failures = 0;
 #define CHECK(cond, ...) do { if (!(cond)) { failures++; \
     printf("FAIL: " __VA_ARGS__); printf("\n"); } } while (0)
 
+/* Scratch containers go to TMPDIR when it is set.  The truncate case appends
+ * about a gigabyte under /tmp, so on a host whose /tmp is a small tmpfs the
+ * run hits ENOSPC — and that used to look like a code failure rather than an
+ * exhausted filesystem.  Same rule as cfs_flash_test and the fsck scripts. */
+static char scratch[256];
+static const char *scratch_path(const char *name) {
+    static char buf[320];
+    snprintf(buf, sizeof buf, "%s/%s", scratch, name);
+    return buf;
+}
+
 /* Hex-dump shaped data: 32 uppercase characters per line.  That is the shape
  * that makes a prefix compress *larger* than the block it came from. */
 static void fill_hex(uint8_t *b, size_t n, int seed) {
@@ -35,7 +46,7 @@ static void fill_hex(uint8_t *b, size_t n, int seed) {
 }
 
 static void case_truncate_growth(int raw) {
-    const char *path = raw ? "/tmp/reg_trunc_raw.cfs" : "/tmp/reg_trunc.cfs";
+    const char *path = scratch_path(raw ? "reg_trunc_raw.cfs" : "reg_trunc.cfs");
     unlink(path);
     CFS *c = cfs_create(path);
     CHECK(c != NULL, "truncate: create");
@@ -87,8 +98,8 @@ static void case_truncate_growth(int raw) {
 }
 
 static void case_pend_overflow(void) {
-    unlink("/tmp/reg_pend.cfs");
-    CFS *c = cfs_create("/tmp/reg_pend.cfs");
+    unlink(scratch_path("reg_pend.cfs"));
+    CFS *c = cfs_create(scratch_path("reg_pend.cfs"));
     CHECK(c != NULL, "pend: create");
     if (!c) return;
     CHECK(cfs_block_resize(c, 1u << 20) == 0, "pend: declare the device");
@@ -113,12 +124,12 @@ static void case_pend_overflow(void) {
     CHECK(ok, "pend: a write spanning %zu small blocks", nb);
     free(big);
     cfs_close(c);
-    unlink("/tmp/reg_pend.cfs");
+    unlink(scratch_path("reg_pend.cfs"));
 }
 
 static void case_batch_read(void) {
-    unlink("/tmp/reg_batch.cfs");
-    CFS *c = cfs_create("/tmp/reg_batch.cfs");
+    unlink(scratch_path("reg_batch.cfs"));
+    CFS *c = cfs_create(scratch_path("reg_batch.cfs"));
     CHECK(c != NULL, "batch: create");
     if (!c) return;
     cfs_set_batch(c, 1);
@@ -135,17 +146,19 @@ static void case_batch_read(void) {
     cfs_set_batch(c, 0);
     cfs_close(c);
     /* And it survives the close. */
-    c = cfs_open("/tmp/reg_batch.cfs", CFS_RDONLY);
+    c = cfs_open(scratch_path("reg_batch.cfs"), CFS_RDONLY);
     got = 0;
     back = c ? cfs_read_all(c, "/B", &got) : NULL;
     CHECK(back && got == n && memcmp(back, b, n) == 0, "batch: reopen sees the write");
     free(back);
     if (c) cfs_close(c);
     free(a); free(b);
-    unlink("/tmp/reg_batch.cfs");
+    unlink(scratch_path("reg_batch.cfs"));
 }
 
 int main(void) {
+    {   const char *t = getenv("TMPDIR");
+        snprintf(scratch, sizeof scratch, "%s", (t && *t) ? t : "/tmp"); }
     printf("[r1] truncate recompressing a prefix that grew\n");
     case_truncate_growth(0);
     printf("[r2] truncate in a RAW container\n");
