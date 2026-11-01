@@ -39,7 +39,18 @@ static int inode_grow_blocks(InodeEntry *e, uint32_t n) {
 
 /* Block payload builder — defined with the block layer, used by truncate. */
 static int block_hole_pack(CFS *c, const uint8_t *seg, size_t len,
-                           uint8_t **out, size_t *outcl);
+                           uint8_t **out, size_t *outcl, unsigned flags);
+
+/* Encoder policy for an entry's blocks.  @block is a device: a guest reads it
+ * in 4 KiB pieces, so its blocks must stay decodable piecewise.  Measured on
+ * a 32 MB ELF, the default policy lets a whole-block match candidate replace
+ * the segmented layout on half the blocks, and those blocks then cost a
+ * whole-block decode (~56 ms) per 4 KiB read; with CPENC_F_RANDOM_ACCESS all
+ * blocks stay segmented (6.5 ms per read) for 8% less ratio.  Ordinary files
+ * keep the default. */
+static unsigned cfs_block_policy(const char *path) {
+    return (path && !strcmp(path, "@block")) ? CPENC_F_RANDOM_ACCESS : 0;
+}
 
 /* Merge layer — defined at the end of this file. */
 static ssize_t dedup_read(CFS *c, InodeEntry *e, void *buf, size_t size, off_t offset);
@@ -1166,7 +1177,8 @@ int cfs_write(CFS *c, const char *path, const void *buf, size_t size) {
             blks[b].data = malloc(mc);
             if (!blks[b].data) { ok = 0; break; }
             blks[b].cl = mc;
-            if (cpenc_compress((const uint8_t*)buf + bo, bs, blks[b].data, &blks[b].cl, 2)) {
+            if (cpenc_compress_ex((const uint8_t*)buf + bo, bs, blks[b].data, &blks[b].cl, 2,
+                                  cfs_block_policy(path))) {
                 ok = 0; break;
             }
         }
@@ -1487,7 +1499,7 @@ int cfs_truncate(CFS *c, const char *path, uint64_t size) {
          * — raw when the container is raw, compressed otherwise. */
         size_t cl = 0;
         uint8_t *comp = NULL;
-        if (block_hole_pack(c, lb, (size_t)rem, &comp, &cl) != 0) { free(lb); return -1; }
+        if (block_hole_pack(c, lb, (size_t)rem, &comp, &cl, cfs_block_policy(e->path)) != 0) { free(lb); return -1; }
         free(lb);
         CfsBlock *lb_blk = &e->raw.blocks[keep - 1];
         if (cl <= lb_blk->comp_size) {
@@ -2155,7 +2167,9 @@ static int block_patch(CFS *c, InodeEntry *e, uint32_t b, const uint8_t *src,
     uint8_t *nc = malloc(mc);
     if (!nc) { free(dec); return -1; }
     size_t ncl = mc;
-    if (cpenc_compress(dec, nolen, nc, &ncl, 2) != 0) { free(nc); free(dec); return -1; }
+    if (cpenc_compress_ex(dec, nolen, nc, &ncl, 2, cfs_block_policy(e->path)) != 0) {
+        free(nc); free(dec); return -1;
+    }
     free(dec);
 
     if (ncl <= blk->comp_size) {
@@ -2172,7 +2186,7 @@ static int block_patch(CFS *c, InodeEntry *e, uint32_t b, const uint8_t *src,
 
 /* Compress a hole segment into a standalone block payload. */
 static int block_hole_pack(CFS *c, const uint8_t *seg, size_t len,
-                           uint8_t **out, size_t *outcl) {
+                           uint8_t **out, size_t *outcl, unsigned flags) {
     if (c->flags & CFS_RAW) {
         *out = raw_block_build(seg, len, outcl);
         return *out ? 0 : -1;
@@ -2181,7 +2195,7 @@ static int block_hole_pack(CFS *c, const uint8_t *seg, size_t len,
     uint8_t *d = malloc(mc);
     if (!d) return -1;
     size_t cl = mc;
-    if (cpenc_compress(seg, len, d, &cl, 2) != 0) { free(d); return -1; }
+    if (cpenc_compress_ex(seg, len, d, &cl, 2, flags) != 0) { free(d); return -1; }
     *out = d; *outcl = cl;
     return 0;
 }
@@ -2379,7 +2393,8 @@ static int cfs_block_write_impl(CFS *c, const void *buf, size_t size, off_t offs
                 uint8_t *b2 = malloc(size);
                 if (!b2) return -1;
                 memcpy(b2, src, size);
-                int rc = block_hole_pack(c, b2, size, &pend_data[np], &pend_cl[np]);
+                int rc = block_hole_pack(c, b2, size, &pend_data[np], &pend_cl[np],
+                                         cfs_block_policy(e->path));
                 free(b2);
                 if (rc != 0) goto fail_pend;
                 pend_idx[np] = PEND_NEW;
@@ -2394,7 +2409,8 @@ static int cfs_block_write_impl(CFS *c, const void *buf, size_t size, off_t offs
             if (!b2) return -1;
             memset(b2, 0, plen);
             memcpy(b2 + plen, src, size);
-            int rc = block_hole_pack(c, b2, plen + size, &pend_data[np], &pend_cl[np]);
+            int rc = block_hole_pack(c, b2, plen + size, &pend_data[np], &pend_cl[np],
+                                     cfs_block_policy(e->path));
             free(b2);
             if (rc != 0) goto fail_pend;
             pend_idx[np] = PEND_NEW;
@@ -2771,7 +2787,7 @@ static int store_append(CFS *c, const uint8_t *buf, size_t len, uint64_t *out_of
     for (uint32_t i = 0; i < nb; i++) {
         size_t bo = (size_t)i * DEDUP_IO_MAX;
         size_t bs = bo + DEDUP_IO_MAX <= len ? DEDUP_IO_MAX : len - bo;
-        if (block_hole_pack(c, buf + bo, bs, &data[i], &cl[i]) != 0) {
+        if (block_hole_pack(c, buf + bo, bs, &data[i], &cl[i], cfs_block_policy(e->path)) != 0) {
             free_pieces(data, cl, ol, nb, i); return -1;
         }
         ol[i] = bs;
@@ -2824,7 +2840,7 @@ static int dedup_write_table(CFS *c, InodeEntry *e, const CfsDedupTable *t) {
     for (uint32_t i = 0; i < nb; i++) {
         size_t bo = (size_t)i * CFS_DEDUP_BLOCK;
         size_t bs = bo + CFS_DEDUP_BLOCK <= sl ? CFS_DEDUP_BLOCK : sl - bo;
-        if (block_hole_pack(c, ser + bo, bs, &data[i], &cl[i]) != 0) {
+        if (block_hole_pack(c, ser + bo, bs, &data[i], &cl[i], 0) != 0) {
             free(ser); free_pieces(data, cl, ol, nb, i); return -1;
         }
         ol[i] = bs;
@@ -3555,7 +3571,7 @@ int cfs_dedup_gc(CFS *c, CfsDedupGcStats *out) {
             /* append through the same cursor discipline as store_append */
             uint32_t nb = 1;
             uint8_t *comp = NULL; size_t cl = 0;
-            if (block_hole_pack(c, buf, want, &comp, &cl) != 0) { rc = -1; break; }
+            if (block_hole_pack(c, buf, want, &comp, &cl, 0) != 0) { rc = -1; break; }
             uint32_t old = te->raw.block_count;
             if (cfs_phys_room(c, (off_t)c->append_off, cl)) { free(comp); rc = CFS_ENOSPC; break; }
             if (inode_grow_blocks(te, old + nb) != 0) { free(comp); rc = -1; break; }
