@@ -9,13 +9,21 @@ int main(int argc, char **argv) {
     static uint8_t big[300000], txt[4000];
     for (size_t i = 0; i < sizeof big; i++) big[i] = (uint8_t)(i * 7 + 3);
     for (size_t i = 0; i < sizeof txt; i++) txt[i] = (uint8_t)("hello iso world\n"[i % 16]);
-    IsoMkEntry e[3] = {
+    IsoMkEntry e[6] = {
         { "boot/kernel.bin", big, sizeof big, 0 },
         { "etc/hello.txt",   txt, sizeof txt, 0 },
         { "readme.md",       txt, 100, 0 },
+        /* A directory that is not the root and has subdirectories of its
+         * own: the installer used to raise a parent's link count twice per
+         * child, and only parents below the root showed it (e2fsck: "ref
+         * count is 8, should be 5").  Without a second-level directory the
+         * fsck acceptance could not see the defect. */
+        { "a/b/one.bin",     txt, 200, 0 },
+        { "a/c/two.bin",     txt, 300, 0 },
+        { "a/d/three.bin",   txt, 400, 0 },
     };
     size_t sz = 0;
-    uint8_t *iso = iso_mk_build(e, 3, "FW", &sz);
+    uint8_t *iso = iso_mk_build(e, 6, "FW", &sz);
     if (!iso) return 1;
     FILE *f = fopen(argv[1], "wb");
     if (!f) { free(iso); return 1; }

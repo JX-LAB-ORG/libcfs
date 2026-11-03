@@ -1988,6 +1988,11 @@ ssize_t cfs_block_read(CFS *c, void *buf, size_t size, off_t offset) {
 }
 
 #define BLOCK_CHUNK (8u << 20)   /* 8MB compression unit: bounds RMW cost */
+/* Appends at or above this size get their own block instead of extending the
+ * previous one (see the pad == 0 branch); below it, small writes keep filling
+ * the block, which is what keeps a 4KB-at-a-time writer at one entry per 8MB
+ * rather than one entry per write. */
+#define APPEND_OWN_BLOCK (1u << 20)
 #define PEND_MAX 128              /* pending-patch slots per write (<=2 touched) */
 /* Sentinel for "this pending entry is a new block, not a patch".
  * It used to be PEND_MAX, which is also a perfectly ordinary block index: once
@@ -2388,7 +2393,17 @@ static int cfs_block_write_impl(CFS *c, const void *buf, size_t size, off_t offs
             return cfs_block_write(c, src, size, (off_t)w0);
         }
         if (pad == 0) {
-            if (nb > 0 && e->raw.blocks[nb-1].orig_size >= BLOCK_CHUNK) {
+            /* A write this large is worth its own block.  Extending the last
+             * block means decoding and re-encoding it whole, and if the
+             * result is bigger (it is, the block just grew) the block layer
+             * appends a fresh copy and leaves the old one dead.  For a
+             * sequential writer that streams in multi-megabyte pieces — the
+             * ISO installer, a disk image being laid down — that made both
+             * the work and the container quadratic (18MB of payload wrote a
+             * 284MB container in three minutes).  A fresh block costs one
+             * encode of exactly the bytes being written. */
+            if ((nb > 0 && e->raw.blocks[nb-1].orig_size >= BLOCK_CHUNK) ||
+                size >= APPEND_OWN_BLOCK) {
                 /* last block full — start a fresh one */
                 uint8_t *b2 = malloc(size);
                 if (!b2) return -1;

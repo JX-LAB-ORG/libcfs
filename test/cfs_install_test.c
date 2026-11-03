@@ -218,6 +218,40 @@ int main(void) {
         }
     }
 
+    /* case E: a file that cannot fit in one extent.
+     *
+     * ext4's ee_len is 15 bits, so one extent covers at most 32768 blocks
+     * (128MB at 4KB).  The installer used to require a *single contiguous
+     * run* for a file, and a block group is 32768 blocks with the group's
+     * bitmaps and inode table at its start: any file above ~128MB failed
+     * with a silent "alloc file" even though most of the disk was free.
+     * Alpine's modloop (179MB) is exactly that case, which is why a real
+     * ISO install failed.  130MB is the smallest payload that must take
+     * more than one extent. */
+    {
+        unlink("/tmp/inst_e.cfs");
+        CFS *c = cfs_create("/tmp/inst_e.cfs");
+        CHECK(c != NULL, "open E");
+        if (c) {
+            size_t biglen = 130u << 20;
+            uint8_t *big = malloc(biglen);
+            CHECK(big != NULL, "E: buffer");
+            if (big) {
+                /* Compressible, so the case stays fast; the extent count
+                 * follows the file's logical size, not its encoded size. */
+                for (size_t i = 0; i < biglen; i++) big[i] = (uint8_t)(i * 7 + 3);
+                IsoMkEntry files[] = {{"big.bin", big, biglen, 0}};
+                const char *paths[] = {"/BIG.BIN"};
+                size_t sizes[] = {biglen};
+                const uint8_t *datas[] = {big};
+                run_case("E", c, 0, 256u << 20, files, 1, paths, sizes, datas);
+                free(big);
+            }
+            cfs_close(c);
+            unlink("/tmp/inst_e.cfs");
+        }
+    }
+
     printf(failures ? "=== %d FAILURES ===\n" : "=== 0 failures ===\n", failures);
     return failures ? 1 : 0;
 }

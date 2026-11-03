@@ -69,6 +69,10 @@ typedef struct {
     int nents, ents_cap;
     DirtyBlock *dirty;
     int ndirty, dirty_cap;
+    /* Coalescing buffer for file data (see pw_big). */
+    uint8_t *wbuf;
+    uint64_t woff;            /* fs-relative offset of wbuf[0] */
+    size_t   wlen;
 } InstCtx;
 
 static uint32_t rd32le(const uint8_t *p) {
@@ -133,20 +137,39 @@ static int cmp_blk(const void *a, const void *b) {
     return x < y ? -1 : x > y ? 1 : 0;
 }
 
+/* Device block size of the layer below (BLOCK_CHUNK in cfs.c). */
+#define DEV_BLK (8u << 20)
+
 static int cache_flush(InstCtx *x) {
     if (!x->ndirty) return 0;
     qsort(x->dirty, (size_t)x->ndirty, sizeof(*x->dirty), cmp_blk);
     int i = 0;
     while (i < x->ndirty) {
-        uint32_t start = x->dirty[i].blk, end = start;
-        uint64_t total = BS;
+        /* Group by *device* block, not by contiguity.  The block layer
+         * re-encodes a whole 8MB device block per write, and when the
+         * re-encoded payload is larger it appends a fresh copy and leaves
+         * the old one dead.  A directory with one entry per file therefore
+         * wrote a few dozen separate 4KB runs into the same device block,
+         * each paying a full 8MB decode+encode and 8MB of dead space (an
+         * 18MB install produced 236MB of container).  One write per device
+         * block turns that into one. */
+        uint32_t start = x->dirty[i].blk;
+        uint64_t dev = (x->base + (uint64_t)start * BS) / DEV_BLK;
         int j = i;
-        while (j + 1 < x->ndirty && x->dirty[j + 1].blk == end + 1) {
-            end++; j++; total += BS;
-        }
-        /* gather into one buffer */
-        uint8_t *buf = malloc((size_t)total);
+        while (j + 1 < x->ndirty &&
+               (x->base + (uint64_t)x->dirty[j + 1].blk * BS) / DEV_BLK == dev)
+            j++;
+        uint32_t end = x->dirty[j].blk;
+        size_t total = (size_t)(end - start + 1) * BS;
+        uint8_t *buf = malloc(total);
         if (!buf) return -1;
+        /* The span can include blocks that are not dirty; their bytes have
+         * to come from the device (data not written yet reads as zero). */
+        if (cfs_block_read(x->c, buf, total,
+                           (off_t)(x->base + (uint64_t)start * BS)) != (ssize_t)total) {
+            free(buf);
+            return -1;
+        }
         for (int k = i; k <= j; k++)
             memcpy(buf + (uint64_t)(x->dirty[k].blk - start) * BS,
                    x->dirty[k].data, BS);
@@ -174,32 +197,143 @@ static int pw(InstCtx *x, uint64_t off, const void *buf, size_t n) {
     return cache_set(x, blk, boff, buf, n);
 }
 
-/* direct big write: block-aligned region, bypasses the cache */
+/* direct big write: block-aligned region, bypasses the cache.
+ *
+ * File data is coalesced first.  The block layer stores a device as ~8MB
+ * blocks and extends the last one by decompressing it, appending the new
+ * bytes and recompressing the whole block; when the result does not fit the
+ * old payload it is appended as a *new* copy (the old one stays behind).  One
+ * cfs_block_write() per file therefore made a sequential install quadratic in
+ * both time and container size: 18MB of ISO payload produced a 284MB
+ * container in three minutes, and a real 287MB Alpine ISO did not finish
+ * before it filled the host.
+ *
+ * The allocator hands out blocks in increasing order, so consecutive file
+ * writes are almost always adjacent.  Holding up to WCOAL bytes and issuing
+ * one write per run turns those hundreds of read-modify-writes into about
+ * payload/WCOAL, which is also how a plain sequential write behaves. */
+#define WCOAL (8u << 20)
+
+static int wflush(InstCtx *x) {
+    if (!x->wlen) return 0;
+    size_t n = x->wlen;
+    x->wlen = 0;
+    return cfs_block_write(x->c, x->wbuf, n, (off_t)(x->base + x->woff)) == 0 ? 0 : -1;
+}
+
 static int pw_big(InstCtx *x, uint64_t off, const void *buf, size_t n) {
     if (off % BS) return -1;
-    return cfs_block_write(x->c, buf, n, (off_t)(x->base + off)) == 0 ? 0 : -1;
+    if (!n) return 0;
+    /* Pad to the block boundary.  A file is allocated whole blocks, so the
+     * tail of its last block belongs to it and is already zero on a fresh
+     * filesystem; writing those zeros is what keeps the next file's data
+     * adjacent, which is what lets the run below merge at all. */
+    size_t tail = (BS - (n % BS)) % BS;
+    if (!x->wbuf) {
+        x->wbuf = malloc(WCOAL);
+        if (!x->wbuf) return -1;
+    }
+    /* Keep the run going across a gap when the gap is small.  Between two
+     * files the allocator may place a directory block or a sub-4KB file;
+     * those are staged in the dirty cache and written after this buffer is
+     * flushed, so filling the gap with zeros here is exactly the "unwritten
+     * data reads as zero" state mkfs leaves behind.  Without this every
+     * small file split the run and the install went back to one
+     * read-modify-write per file. */
+    if (x->wlen) {
+        uint64_t end = x->woff + x->wlen;
+        if (off > end) {
+            uint64_t gap = off - end;
+            /* Only bridge blocks the allocator has not handed out.  A gap can
+             * contain the metadata at a later block group's start (bitmaps,
+             * inode table): zeroing that here would corrupt the filesystem,
+             * and the cache flush that rewrites it runs after this buffer. */
+            int bridgeable = 1;
+            if (gap <= (WCOAL / 2) && x->wlen + gap + n + tail <= WCOAL) {
+                for (uint64_t b = end / BS; b < off / BS; b++) {
+                    if (x->bbm[(b >> 3)] & (uint8_t)(1u << (b & 7))) { bridgeable = 0; break; }
+                }
+                if (bridgeable) {
+                    memset(x->wbuf + x->wlen, 0, (size_t)gap);
+                    x->wlen += (size_t)gap;
+                }
+            } else {
+                bridgeable = 0;
+            }
+            if (!bridgeable && wflush(x)) return -1;
+        } else if (off < end) {
+            if (wflush(x)) return -1;      /* overlapping write: start over */
+        }
+    }
+    if (n + tail >= WCOAL) {
+        if (wflush(x)) return -1;
+        if (cfs_block_write(x->c, buf, n, (off_t)(x->base + off)) != 0) return -1;
+        if (tail) {
+            static const uint8_t z[BS];
+            if (cfs_block_write(x->c, z, tail, (off_t)(x->base + off + n)) != 0) return -1;
+        }
+        return 0;
+    }
+    if (x->wlen + n + tail > WCOAL) { if (wflush(x)) return -1; }
+    if (!x->wlen) x->woff = off;
+    memcpy(x->wbuf + x->wlen, buf, n);
+    x->wlen += n;
+    if (tail) {
+        memset(x->wbuf + x->wlen, 0, tail);
+        x->wlen += tail;
+    }
+    return 0;
 }
 
 /* ── bitmaps ────────────────────────────────────────────────── */
 static void bm_set(uint8_t *bm, uint32_t bit) { bm[bit >> 3] |= (uint8_t)(1u << (bit & 7)); }
+static void bm_clr(uint8_t *bm, uint32_t bit) { bm[bit >> 3] &= (uint8_t)~(1u << (bit & 7)); }
+
+/* Allocate the longest run of free blocks at the cursor, up to `want`.
+ * Returns how many were allocated (0 = nothing free).  The run is capped at
+ * 32768 because that is the largest initialized extent ext4 can describe
+ * (ee_len is 15 bits; 32769 would encode "uninitialized").
+ *
+ * The scan wraps around the filesystem.  It used to go forward only, so once
+ * the cursor reached the last block a file could not be placed at all even
+ * with most of the disk free — the install of a real ISO failed on its first
+ * large file with 219369 free blocks showing in the same message. */
+static uint32_t alloc_run(InstCtx *x, uint32_t want, uint32_t *first) {
+    if (want > 32768) want = 32768;
+    uint32_t bc = x->bc;
+    uint32_t run = 0, rstart = 0, best = 0, bstart = 0;
+    for (uint32_t i = 0; i < bc; i++) {
+        uint32_t b = x->next_block + i;
+        if (b >= bc) b -= bc;                   /* wrap */
+        if (x->bbm[b >> 3] & (uint8_t)(1u << (b & 7))) { run = 0; continue; }
+        if (!run) rstart = b;
+        run++;
+        if (run > best) { best = run; bstart = rstart; }
+        if (run >= want) break;
+    }
+    if (!best) return 0;
+    uint32_t n = best > want ? want : best;
+    *first = bstart;
+    for (uint32_t i = 0; i < n; i++) bm_set(x->bbm, bstart + i);
+    x->next_block = bstart + n < bc ? bstart + n : 0;
+    x->free_blocks -= n;
+    return n;
+}
 
 static uint32_t alloc_blocks(InstCtx *x, uint32_t n, uint32_t *first) {
     if (!n) { *first = 0; return 0; }
-    /* First run of n free blocks from the cursor.  Used blocks (metadata of
-     * any group, already-allocated data) are simply skipped, so this works
-     * for any group layout. */
-    uint32_t start = x->next_block, run = 0;
-    for (uint32_t b = x->next_block; b < x->bc; b++) {
-        if (x->bbm[b >> 3] & (uint8_t)(1u << (b & 7))) { run = 0; start = b + 1; continue; }
-        if (++run == n) {
-            *first = start;
-            for (uint32_t i = 0; i < n; i++) bm_set(x->bbm, start + i);
-            x->next_block = start + n;
-            x->free_blocks -= n;
-            return n;
-        }
+    /* Exact allocation (a directory block): take the longest run the wrapper
+     * finds and give it back if it is not long enough. */
+    uint32_t b = 0, prev = x->next_block;
+    uint32_t got = alloc_run(x, n, &b);
+    if (got < n) {
+        for (uint32_t i = 0; i < got; i++) bm_clr(x->bbm, b + i);
+        x->free_blocks += got;
+        x->next_block = prev;
+        return 0;
     }
-    return 0;
+    *first = b;
+    return n;
 }
 
 static uint32_t alloc_inode(InstCtx *x) {
@@ -233,9 +367,12 @@ static int write_inode(InstCtx *x, uint32_t ino, const Ext4Inode *in) {
 }
 
 /* Fresh inode with one extent {ee_block=0, ee_len, ee_start} */
-static void make_inode(Ext4Inode *in, uint16_t mode, uint32_t size,
-                       uint32_t ee_len, uint32_t ee_start, uint16_t links,
-                       uint32_t mtime) {
+/* Write an inode with up to four inline extents (the most that fits in
+ * i_block without an extent tree), `nr` of them. */
+static void make_inode_ext(Ext4Inode *in, uint16_t mode, uint32_t size,
+                           uint32_t nblk, const uint32_t *rblk,
+                           const uint32_t *rlen, int nr, uint16_t links,
+                           uint32_t mtime) {
     memset(in, 0, sizeof(*in));
     in->i_mode = mode;
     in->i_size_lo = size;
@@ -244,14 +381,30 @@ static void make_inode(Ext4Inode *in, uint16_t mode, uint32_t size,
     in->i_extra_isize = 28;
     uint32_t now = mtime ? mtime : (uint32_t)time(NULL);
     in->i_atime = now; in->i_ctime = now; in->i_mtime = now; in->i_crtime = now;
-    in->i_blocks_lo = ee_len * (BS / 512);
-    if (ee_len == 0 && size == 0) return;  /* empty file: no extent */
-    in->i_block[0] = 0xF30A | (1u << 16);  /* header: magic, entries=1 */
+    in->i_blocks_lo = nblk * (BS / 512);
+    /* An empty file still carries a valid (zero-entry) extent header.  With
+     * EXT4_EXTENTS_FL set and i_block left zeroed, e2fsck calls it a corrupt
+     * extent header and offers to clear the inode. */
+    in->i_block[0] = 0xF30A | ((uint32_t)nr << 16);  /* header: magic, entries */
     in->i_block[1] = 4;                    /* max entries */
     in->i_block[2] = 0;
-    in->i_block[3] = 0;                    /* ee_block */
-    in->i_block[4] = ee_len;               /* ee_len, ee_start_hi=0 */
-    in->i_block[5] = ee_start;
+    if (nblk == 0 || size == 0) return;
+    if (nr < 1 || nr > 4) nr = 1;
+    uint32_t lb = 0;
+    for (int k = 0; k < nr; k++) {
+        in->i_block[3 + 3 * k] = lb;                       /* ee_block */
+        in->i_block[4 + 3 * k] = rlen[k];                  /* ee_len, hi = 0 */
+        in->i_block[5 + 3 * k] = rblk[k];                  /* ee_start_lo */
+        lb += rlen[k];
+    }
+}
+
+static void make_inode(Ext4Inode *in, uint16_t mode, uint32_t size,
+                       uint32_t ee_len, uint32_t ee_start, uint16_t links,
+                       uint32_t mtime) {
+    uint32_t b = ee_start, l = ee_len;
+    make_inode_ext(in, mode, size, ee_len, &b, &l,
+                   ee_len ? 1 : 0, links, mtime);
 }
 
 /* grow a directory by one block: append extent entry, return new block */
@@ -421,6 +574,9 @@ static int ctx_init(InstCtx *x, CFS *c, uint64_t base) {
 }
 
 static int ctx_finish(InstCtx *x) {
+    /* File data first: the bitmaps and superblock written below describe
+     * blocks whose bytes must already be on the device. */
+    if (wflush(x)) return -1;
     uint8_t *gdt = malloc((size_t)x->gdt_b * BS);
     if (!gdt || pr(x, (uint64_t)BS, gdt, (size_t)x->gdt_b * BS)) { free(gdt); return -1; }
 
@@ -510,7 +666,7 @@ int cfs_mkfs_ext4_install(CFS *c, uint64_t base_off, uint64_t size,
     int rc = 0;
     for (int i = 0; i < n && rc == 0; i++) {
         IsoEntry e;
-        if (iso9660_get(fs, i, &e)) { rc = -1; break; }
+        if (iso9660_get(fs, i, &e)) { fprintf(stderr, "install: reading ISO entry %d failed\n", i); rc = -1; break; }
         char child[256];
         int pino = parent_ino(&x, e.path, child, sizeof(child));
         if (pino < 0) { fprintf(stderr, "DBG: parent_ino %s\n", e.path); rc = -1; break; }
@@ -531,35 +687,61 @@ if (e.is_dir) {
             make_inode(&in, 0x41ED, BS, 1, blk, 2, e.mtime);
             if (write_inode(&x, ino, &in)) { rc = -1; break; }
             if (dir_add(&x, (uint32_t)pino, child, ino, 2)) { fprintf(stderr, "DBG: diradd dir\n"); rc = -1; break; }
-            if (pino != 2) {
-                Ext4Inode pin;
-                if (read_inode(&x, (uint32_t)pino, &pin)) { rc = -1; break; }
-                pin.i_links_count++;
-                if (write_inode(&x, (uint32_t)pino, &pin)) { rc = -1; break; }
-            }
+            /* dir_add() already raises the parent's link count for a new
+             * subdirectory; doing it here too counted every subdirectory
+             * twice (a directory with five children ended up with twelve
+             * links where e2fsck expects seven). */
             if (reg_ent(&x, e.path, ino, 1)) { rc = -1; break; }
         } else {
-            if (e.offset + e.size > iso_sz) { rc = -1; break; }
+            if (e.offset + e.size > iso_sz) { fprintf(stderr, "install: %s offset=%llu size=%zu past ISO (%zu)\n", e.path, (unsigned long long)e.offset, e.size, iso_sz); rc = -1; break; }
             uint32_t ino = alloc_inode(&x);
             uint32_t nblk = (uint32_t)((e.size + BS - 1) / BS);
-            uint32_t blk = 0;
-            if (!ino || (nblk && !alloc_blocks(&x, nblk, &blk))) { fprintf(stderr, "DBG: alloc file\n"); rc = -1; break; }
+            /* A file used to need one contiguous run, which cannot exceed a
+             * block group: Alpine's modloop (179MB) is 45781 blocks against
+             * a 32760-block maximum, so a real ISO failed at exactly the
+             * first big file.  Scatter it over up to four extents (what fits
+             * in the inode without an extent tree) instead. */
+            uint32_t rblk[4], rlen[4], nr = 0, left = nblk, first = 0;
+            while (left && nr < 4) {
+                uint32_t b = 0;
+                uint32_t want = left > 32768 ? 32768 : left;   /* ee_len is 15 bits */
+                uint32_t got = alloc_run(&x, want, &b);
+                if (!got) break;
+                if (!nr) first = b;
+                rblk[nr] = b; rlen[nr] = got; nr++;
+                left -= got;
+            }
+            if (!ino || (nblk && left)) {
+                fprintf(stderr, "install: %s needs %u blocks, %u left after 4 extents\n",
+                        e.path, nblk, left);
+                rc = -1; break;
+            }
             if (e.size >= BS) {
-                if (pw_big(&x, (uint64_t)blk * BS, iso_img + e.offset, e.size)) { fprintf(stderr, "DBG: pw_big\n"); rc = -1; break; }
+                size_t done = 0;
+                for (uint32_t r = 0; r < nr; r++) {
+                    size_t bytes = (size_t)rlen[r] * BS;
+                    if (done + bytes > e.size) bytes = e.size - done;
+                    if (pw_big(&x, (uint64_t)rblk[r] * BS, iso_img + e.offset + done, bytes)) {
+                        fprintf(stderr, "DBG: pw_big\n"); rc = -1; break;
+                    }
+                    done += bytes;
+                }
+                if (rc) break;
             } else if (e.size) {
-                if (pw(&x, (uint64_t)blk * BS, iso_img + e.offset, e.size)) { fprintf(stderr, "DBG: pw small\n"); rc = -1; break; }
+                if (pw(&x, (uint64_t)first * BS, iso_img + e.offset, e.size)) { fprintf(stderr, "DBG: pw small\n"); rc = -1; break; }
             }
             Ext4Inode in;
-            make_inode(&in, 0x81A4, (uint32_t)e.size, nblk, blk, 1, e.mtime);
+            make_inode_ext(&in, 0x81A4, (uint32_t)e.size, nblk, rblk, rlen,
+                           (int)nr, 1, e.mtime);
             if (write_inode(&x, ino, &in)) { fprintf(stderr, "DBG: wino\n"); rc = -1; break; }
             if (dir_add(&x, (uint32_t)pino, child, ino, 1)) { fprintf(stderr, "DBG: diradd file\n"); rc = -1; break; }
-            if (reg_ent(&x, e.path, ino, 0)) { rc = -1; break; }
+            if (reg_ent(&x, e.path, ino, 0)) { fprintf(stderr, "install: entry table full at %s\n", e.path); rc = -1; break; }
         }
     }
 
     if (rc == 0) rc = ctx_finish(&x);
     if (rc) fprintf(stderr, "DBG: loop/finish rc=%d (n=%d)\n", rc, n);
-    free(x.bbm); free(x.ibm); free(x.ents); free(x.dirty);
+    free(x.bbm); free(x.ibm); free(x.ents); free(x.dirty); free(x.wbuf);
     free(x.bmp); free(x.ibmp); free(x.itab);
     iso9660_close(fs);
     return rc;
