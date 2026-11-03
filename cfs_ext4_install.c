@@ -386,7 +386,9 @@ static void make_inode_ext(Ext4Inode *in, uint16_t mode, uint32_t uid,
     in->i_links_count = links;
     in->i_flags = 0x00080000;              /* EXT4_EXTENTS_FL */
     in->i_extra_isize = 28;
-    uint32_t now = mtime ? mtime : (uint32_t)time(NULL);
+    /* No timestamp in the ISO: use the epoch, not the clock, so the image
+     * stays reproducible. */
+    uint32_t now = mtime;
     in->i_atime = now; in->i_ctime = now; in->i_mtime = now; in->i_crtime = now;
     in->i_blocks_lo = nblk * (BS / 512);
     /* An empty file still carries a valid (zero-entry) extent header.  With
@@ -673,7 +675,12 @@ int cfs_mkfs_ext4_install(CFS *c, uint64_t base_off, uint64_t size,
     if (!fs) { fprintf(stderr, "DBG: iso9660_open\n"); return -1; }
     int n = iso9660_nfiles(fs);
 
-    if (cfs_mkfs_ext4_at(c, base_off, size)) { fprintf(stderr, "DBG: mkfs\n"); iso9660_close(fs); return -1; }
+    /* The ISO's own volume date, not the clock: installing the same ISO must
+     * produce the same bytes (the superblock, the root inode and the
+     * filesystem UUID all derive from it). */
+    if (cfs_mkfs_ext4_at_time(c, base_off, size, iso9660_volume_time(fs))) {
+        fprintf(stderr, "DBG: mkfs\n"); iso9660_close(fs); return -1;
+    }
 
     InstCtx x = {0};
     if (ctx_init(&x, c, base_off)) {

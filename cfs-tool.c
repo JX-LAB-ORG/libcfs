@@ -1,6 +1,7 @@
 #define _GNU_SOURCE
 #include "cfs.h"
 #include "cfs_part.h"            /* table geometry: 1MiB start, GPT last usable */
+#include "cfs_iso9660.h"         /* the ISO volume date, for a reproducible install */
 #include "cfs_format.h"          /* CFS_VERSION: the on-disk container format */
 #include "../libcpool/cpenc.h"   /* CPENC_VERSION, for --version */
 #include <stdio.h>
@@ -135,16 +136,23 @@ static void fmt_size(char *buf, size_t n, uint64_t v) {
  * partition table and the wrong one for a device geometry: "--size 1024"
  * must mean 1 KiB, not 512 KiB. */
 static int parse_flash_size(const char *s, uint64_t *out) {
-    if (!s || !*s || s[0] == '-') return -1;   /* strtoull would wrap a negative */
+    if (!s) return -1;
+    const char *p = s;
+    while (*p == ' ' || *p == '\t' || *p == '\n' || *p == '\r' ||
+           *p == '\v' || *p == '\f') p++;
+    /* strtoull skips leading whitespace and accepts a sign, so testing s[0]
+     * missed " -1" (wraps to UINT64_MAX) and " +1".  Look at the first
+     * character strtoull will actually parse. */
+    if (!*p || *p == '-' || *p == '+') return -1;
     char *end;
     errno = 0;
     /* Base 10 unless the literal is explicitly hexadecimal.  Base 0 would
      * turn a leading zero into octal, so "--offset 04096" would silently
      * mean 2118 bytes — and a flash offset is exactly where being wrong is
      * invisible. */
-    int base = (s[0] == '0' && (s[1] == 'x' || s[1] == 'X')) ? 16 : 10;
-    unsigned long long v = strtoull(s, &end, base);
-    if (end == s || errno == ERANGE) return -1;
+    int base = (p[0] == '0' && (p[1] == 'x' || p[1] == 'X')) ? 16 : 10;
+    unsigned long long v = strtoull(p, &end, base);
+    if (end == p || errno == ERANGE) return -1;
     uint64_t mul = 1;
     if (*end == 'K' || *end == 'k') { mul = 1024ULL; end++; }
     else if (*end == 'M' || *end == 'm') { mul = 1048576ULL; end++; }
@@ -236,6 +244,10 @@ static int flash_program(CfsFlash *f, uint64_t off, const uint8_t *buf,
 
 /* ── install layouts ──────────────────────────────────────────── */
 #define LIVE_ALIGN (1ULL << 20)
+/* Smallest system partition live_layout accepts: below this the ext4 image
+ * has no room to be worth writing.  Named because the diagnostic derives the
+ * minimum disk size from it instead of restating a number. */
+#define LIVE_SYS_MIN (4ULL << 20)
 
 static void install_usage(const char *prog) {
     fprintf(stderr,
@@ -267,7 +279,8 @@ static void install_usage(const char *prog) {
  *
  * Errors: -1 disk too small for GPT, -2 unusable --persistent size,
  * -3 persistent partition leaves too little for the system, -4 the ISO does
- * not fit the system partition. */
+ * not fit the system partition, -5 --persistent size overflows the MiB
+ * rounding (and so would wrap to 0 and look usable). */
 static int live_layout(uint64_t disk_sz, uint64_t iso_sz, uint64_t persist_sz,
                        int has_persist, uint64_t *sys_start, uint64_t *sys_sz,
                        uint64_t *per_start, uint64_t *per_sz) {
@@ -281,6 +294,9 @@ static int live_layout(uint64_t disk_sz, uint64_t iso_sz, uint64_t persist_sz,
     uint64_t per = 0, per_off = usable_end;
     if (has_persist) {
         if (persist_sz == 0) return -2;
+        /* Rounding up must not wrap: UINT64_MAX would become 0, pass the
+         * room check below, and only fail after the output exists. */
+        if (persist_sz > UINT64_MAX - (LIVE_ALIGN - 1)) return -5;
         per = (persist_sz + LIVE_ALIGN - 1) & ~(LIVE_ALIGN - 1);
         if (per >= usable_end - start) return -3;
         per_off = usable_end - per;
@@ -292,9 +308,21 @@ static int live_layout(uint64_t disk_sz, uint64_t iso_sz, uint64_t persist_sz,
     *sys_sz = sys;
     if (has_persist) { *per_start = per_off; *per_sz = per; }
 
-    if (sys < (4ULL << 20)) return has_persist ? -3 : -1;
+    if (sys < LIVE_SYS_MIN) return has_persist ? -3 : -1;
     if (sys < iso_sz) return -4;
     return 0;
+}
+
+/* Smallest disk live_layout() accepts, derived from its own constants: the
+ * last usable byte (after the GPT tail reserve, rounded down to a MiB) must
+ * leave a start-aligned system partition of at least LIVE_SYS_MIN, plus the
+ * persistent partition when one was asked for.  Duplicating the number in the
+ * diagnostic is how "min 8MB" survived next to a real minimum of 5,260,288
+ * bytes. */
+static uint64_t live_min_disk(int has_persist) {
+    uint64_t need = LIVE_ALIGN + LIVE_SYS_MIN + (has_persist ? LIVE_ALIGN : 0);
+    uint64_t usable_sectors = need / MBR_SECTOR_SIZE;   /* need is MiB-aligned */
+    return (usable_sectors + GPT_LAST_USABLE_RESERVE) * MBR_SECTOR_SIZE;
 }
 
 /* Build a fresh table with `n` equal-sized partitions and return partition
@@ -848,22 +876,41 @@ int main(int argc, char *argv[]) {
             if (lr != 0) {
                 if (lr == -2)
                     fprintf(stderr, "install: --persistent needs a non-zero size\n");
+                else if (lr == -5)
+                    fprintf(stderr, "install: --persistent size %llu B is too large (MiB rounding would overflow)\n",
+                            (unsigned long long)persist_sz);
                 else if (lr == -3)
                     fprintf(stderr, "install: --persistent %llu MB leaves no room for the system partition on a %llu MB disk\n",
                             (unsigned long long)(persist_sz >> 20), (unsigned long long)(disk_sz >> 20));
                 else if (lr == -4)
                     fprintf(stderr, "install: ISO (%zu B) does not fit the %llu MB system partition\n",
                             isz, (unsigned long long)(sys_sz >> 20));
-                else
-                    fprintf(stderr, "install: disk too small for a GPT live layout (min 8MB)\n");
+                else {
+                    char minsz[16];
+                    uint64_t min_disk = live_min_disk(persist_req);
+                    fmt_size(minsz, sizeof(minsz), min_disk);
+                    fprintf(stderr, "install: disk too small for a %s live layout (min %llu bytes / %s)\n",
+                            mbr ? "MBR" : "GPT", (unsigned long long)min_disk, minsz);
+                }
                 free(iso); return 1;
             }
         }
 
-        unlink(out);
-        CFS *c = cfs_create(out);
-        if (!c) { perror(out); free(iso); return 1; }
-        if (raw && cfs_set_raw(c) != 0) { fprintf(stderr, "install: set raw failed\n"); cfs_close(c); unlink(out); free(iso); return 1; }
+        /* Build into a temporary path in the same directory and rename it on
+         * success.  A SIGKILL then cannot leave a half-installed image under
+         * the requested name, and a failed install does not destroy an
+         * existing container at that path either. */
+        size_t olen = strlen(out);
+        char *tmpout = malloc(olen + 32);
+        if (!tmpout) { free(iso); return 1; }
+        snprintf(tmpout, olen + 32, "%s.tmp.%ld", out, (long)getpid());
+        unlink(tmpout);
+        CFS *c = cfs_create(tmpout);
+        if (!c) {
+            fprintf(stderr, "install: cannot create %s: %s\n", out, strerror(errno));
+            free(tmpout); free(iso); return 1;
+        }
+        if (raw && cfs_set_raw(c) != 0) { fprintf(stderr, "install: set raw failed\n"); cfs_close(c); unlink(tmpout); free(tmpout); free(iso); return 1; }
         cfs_block_resize(c, disk_sz);
 
         int rc, sys_idx = 0, per_idx = 0;
@@ -872,18 +919,23 @@ int main(int argc, char *argv[]) {
             int kind = mbr ? CFS_PART_MBR : CFS_PART_GPT;
             if (cfs_part_label(c, kind) != 0) {
                 fprintf(stderr, "install: could not create the %s partition table\n", mbr ? "MBR" : "GPT");
-                cfs_close(c); unlink(out); free(iso); return 1;
+                cfs_close(c); unlink(tmpout); free(tmpout); free(iso); return 1;
             }
-            sys_idx = cfs_part_add(c, sys_start, sys_sz, MBR_TYPE_LINUX, NULL, 0);
+            /* The read-only attribute goes into the same save that creates
+             * the system partition, so there is no window in which a valid
+             * table describes a system partition without it. */
+            sys_idx = cfs_part_add_attrs(c, sys_start, sys_sz, MBR_TYPE_LINUX,
+                                         NULL, 0,
+                                         mbr ? 0 : GPT_ATTR_READ_ONLY);
             if (sys_idx < 1) {
                 fprintf(stderr, "install: system partition setup failed (%d)\n", sys_idx);
-                cfs_close(c); unlink(out); free(iso); return 1;
+                cfs_close(c); unlink(tmpout); free(tmpout); free(iso); return 1;
             }
             if (persist_req) {
                 per_idx = cfs_part_add(c, per_start, per_sz, MBR_TYPE_LINUX, NULL, 0);
                 if (per_idx < 1) {
                     fprintf(stderr, "install: persistent partition setup failed (%d)\n", per_idx);
-                    cfs_close(c); unlink(out); free(iso); return 1;
+                    cfs_close(c); unlink(tmpout); free(tmpout); free(iso); return 1;
                 }
             }
             base = sys_start; fsize = sys_sz;
@@ -893,27 +945,34 @@ int main(int argc, char *argv[]) {
             int ar = create_partitions(c, kind, part, disk_sz, &p);
             if (ar != 0) {
                 fprintf(stderr, "install: partition setup failed (%d)\n", ar);
-                cfs_close(c); unlink(out); free(iso); return 1;
+                cfs_close(c); unlink(tmpout); free(tmpout); free(iso); return 1;
             }
             base = p.start; fsize = p.size;
         }
         if ((uint64_t)isz > fsize) {
             fprintf(stderr, "install: ISO (%zu B) does not fit filesystem (%llu B)\n", isz, (unsigned long long)fsize);
-            cfs_close(c); unlink(out); free(iso); return 1;
+            cfs_close(c); unlink(tmpout); free(tmpout); free(iso); return 1;
         }
 
         rc = cfs_mkfs_ext4_install(c, base, fsize, iso, (size_t)isz);
-        if (rc == 0 && persist_req)
-            rc = cfs_mkfs_ext4_at(c, per_start, per_sz);
-        if (rc == 0 && live && !mbr &&
-            cfs_part_attr_set(c, sys_idx, GPT_ATTR_READ_ONLY, 0) != 0) {
-            fprintf(stderr, "install: could not mark the system partition read-only\n");
-            rc = -1;
+        if (rc == 0 && persist_req) {
+            /* The persistent partition is formatted from the same inputs, so
+             * it takes the same fixed timestamp: installing one ISO twice
+             * must produce identical images. */
+            uint32_t vt = 0;
+            IsoFs *vf = iso9660_open(iso, (size_t)isz);
+            if (vf) { vt = iso9660_volume_time(vf); iso9660_close(vf); }
+            rc = cfs_mkfs_ext4_at_time(c, per_start, per_sz, vt);
         }
         cfs_finalise(c);
         cfs_close(c);
         free(iso);
-        if (rc != 0) { fprintf(stderr, "install: failed (%d)\n", rc); unlink(out); return 1; }
+        if (rc != 0) { fprintf(stderr, "install: failed (%d)\n", rc); unlink(tmpout); free(tmpout); return 1; }
+        if (rename(tmpout, out) != 0) {
+            fprintf(stderr, "install: cannot rename %s to %s: %s\n", tmpout, out, strerror(errno));
+            unlink(tmpout); free(tmpout); return 1;
+        }
+        free(tmpout);
 
         if (live) {
             printf("cfs: live layout on %s (%llu MB disk, %s)\n", out,
@@ -1046,16 +1105,21 @@ int main(int argc, char *argv[]) {
         int n = cfs_part_count(c);
         uint64_t dsz = cfs_block_size(c);
         if (n < 0) { cfs_close(c); return 1; }
+        /* The table type comes from the table itself (part_load verified the
+         * GPT header signature and CRCs at LBA1), not from whichever
+         * partition happens to be numbered 1: after `partdel 1` that entry is
+         * gone while the disk is still GPT. */
+        int kind = cfs_part_table_kind(c);
+        if (kind < 0) { cfs_close(c); return 1; }
         printf("Disk: %s   size=%llu  (%llu sectors x 512B)\n", argv[2],
                (unsigned long long)dsz, (unsigned long long)(dsz / 512));
+        printf("Partition table: %s\n",
+               kind == CFS_PART_GPT ? "gpt" :
+               kind == CFS_PART_MBR ? "mbr" : "none");
         if (n == 0) {
-            printf("Partition table: none\n");
             cfs_close(c);
             return 0;
         }
-        CfsPartition p0;
-        int has = cfs_part_get(c, 1, &p0) == 0;
-        printf("Partition table: %s\n", has && p0.is_gpt ? "gpt" : "mbr");
         printf("#  Start    End     Sectors   Size  Type   Flags\n");
         for (int i = 1; i <= 128; i++) {
             CfsPartition p;

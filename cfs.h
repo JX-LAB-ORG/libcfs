@@ -191,6 +191,8 @@ typedef struct {
     int      bootable;   /* 1 = boot flag (MBR status 0x80) */
     char     type_str[40];
     char     guid[37];   /* GPT partition GUID */
+    uint64_t attrs;      /* GPT attribute bits (bit 2 = legacy bootable,
+                          * bit 60 = read-only); 0 for MBR */
 } CfsPartition;
 
 #define CFS_PART_NONE 0
@@ -202,8 +204,15 @@ int     cfs_part_get(CFS *cfs, int idx, CfsPartition *out);
 ssize_t cfs_part_read(CFS *cfs, int idx, void *buf, size_t size, off_t offset);
 int     cfs_part_write(CFS *cfs, int idx, const void *buf, size_t size, off_t offset);
 int     cfs_part_label(CFS *cfs, int kind);       /* CFS_PART_NONE/MBR/GPT */
+int     cfs_part_table_kind(CFS *cfs);            /* parsed table kind, -1 on error */
 int     cfs_part_add(CFS *cfs, uint64_t start, uint64_t size,
                      uint8_t mbr_type, const char *guid, int bootable);
+/* Same as cfs_part_add, but the GPT attribute bits are stored by the save
+ * that creates the entry, so a reader never sees a partition whose flags are
+ * still to be applied.  Ignored for MBR. */
+int     cfs_part_add_attrs(CFS *cfs, uint64_t start, uint64_t size,
+                           uint8_t mbr_type, const char *guid, int bootable,
+                           uint64_t attrs);
 int     cfs_part_del(CFS *cfs, int idx);
 int     cfs_part_type(CFS *cfs, int idx, uint8_t mbr_type, const char *guid, int bootable);
 void    cfs_part_invalidate(CFS *cfs);
@@ -211,6 +220,10 @@ void    cfs_part_invalidate(CFS *cfs);
 /* ─── Self-contained mkfs ──────────────────────────────────── */
 int     cfs_mkfs_ext4(CFS *cfs, uint64_t disk_sz);
 int     cfs_mkfs_ext4_at(CFS *cfs, uint64_t base_off, uint64_t size);
+/* Same, with the filesystem timestamp chosen by the caller instead of the
+ * clock: the installer passes the ISO's volume date so installing the same
+ * ISO twice produces byte-identical images. */
+int     cfs_mkfs_ext4_at_time(CFS *cfs, uint64_t base_off, uint64_t size, uint32_t t);
 int     cfs_mkfs_ext4_install(CFS *cfs, uint64_t base_off, uint64_t size,
                               const uint8_t *iso_img, size_t iso_sz);
 int     cfs_mkfs_fat32(CFS *cfs, uint64_t disk_sz);

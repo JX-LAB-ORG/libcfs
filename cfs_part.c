@@ -208,7 +208,8 @@ static int gpt_parse(const uint8_t *table, size_t table_len,
         p->start = fl * MBR_SECTOR_SIZE;
         p->size = (ll >= fl) ? (ll - fl + 1) * MBR_SECTOR_SIZE : 0;
         p->is_gpt = 1;
-        p->bootable = (le64r((const uint8_t *)&ge->attrs) & 4) ? 1 : 0;  /* bit2: legacy bootable */
+        p->attrs = le64r((const uint8_t *)&ge->attrs);
+        p->bootable = (p->attrs & 4) ? 1 : 0;  /* bit2: legacy bootable */
         const char *tn = gpt_type_name(ge->type_guid);
         snprintf(p->type_str, sizeof(p->type_str), "%s", tn ? tn : "unknown");
         guid_to_str(ge->type_guid, p->guid);
@@ -218,7 +219,7 @@ static int gpt_parse(const uint8_t *table, size_t table_len,
 
 static void gpt_build(uint8_t *lba0, uint8_t *hdr, uint8_t *entries,
                       const CfsPartition *parts, int n,
-                      uint64_t disk_sectors, const uint8_t *old_entries) {
+                      uint64_t disk_sectors) {
     /* Protective MBR @LBA0 (type 0xEE, NOT the 0xEF ESP type) */
     mbr_build(lba0, NULL, 0);
     MbrEntry *pe = (MbrEntry *)(lba0 + MBR_PART_OFF);
@@ -259,20 +260,13 @@ static void gpt_build(uint8_t *lba0, uint8_t *hdr, uint8_t *entries,
         uint64_t sectors = parts[i].size / MBR_SECTOR_SIZE;
         le64w((uint8_t *)&ge->first_lba, start);
         le64w((uint8_t *)&ge->last_lba, start + sectors - 1);
-        if (parts[i].bootable) le64w((uint8_t *)&ge->attrs, 4);
-        /* Attributes are not part of CfsPartition, so a table rebuild would
-         * otherwise drop every type-specific bit — the live system
-         * partition's read-only flag would disappear the first time someone
-         * ran partadd/parttype.  Carry them over when the geometry shows the
-         * entry is the same partition; bit 2 stays owned by `bootable`. */
-        if (old_entries) {
-            const uint8_t *oe = old_entries + (size_t)slot * GPT_ENTRY_SIZE;
-            if (!memcmp(oe + 32, (const uint8_t *)ge + 32, 16)) {   /* first/last LBA */
-                uint64_t oa = le64r(oe + GPT_ENTRY_ATTRS_OFF);
-                uint64_t na = le64r((uint8_t *)ge + GPT_ENTRY_ATTRS_OFF);
-                le64w((uint8_t *)ge + GPT_ENTRY_ATTRS_OFF, (na & 4ULL) | (oa & ~4ULL));
-            }
-        }
+        /* Attributes are part of CfsPartition (gpt_parse fills them), so a
+         * table rebuild preserves type-specific bits such as the live
+         * system partition's read-only flag, and cfs_part_add_attrs() can
+         * set them in the very save that creates the entry.  Bit 2 (legacy
+         * bootable) is owned by `bootable`. */
+        le64w((uint8_t *)&ge->attrs,
+              (parts[i].attrs & ~4ULL) | (parts[i].bootable ? 4ULL : 0));
         /* name: "cfs-partN" UTF-16LE */
         char nm[32];
         snprintf(nm, sizeof(nm), "cfs-part%d", slot + 1);
@@ -383,9 +377,7 @@ static int part_save(CFS *c) {
         uint64_t backup_lba = sectors - 1;
         uint64_t backup_off = backup_lba * MBR_SECTOR_SIZE - GPT_ENTRIES_BYTES;
 
-        /* Snapshot the current table first: it is needed both for rollback
-         * and for gpt_build to carry over attribute bits it cannot see in
-         * CfsPartition (the live read-only flag). */
+        /* Snapshot the current table first: a failed save restores it. */
         if (cfs_block_read(c, oldprim, GPT_TABLE_BYTES, 0) != (ssize_t)GPT_TABLE_BYTES ||
             cfs_block_read(c, oldback, back_len, (off_t)backup_off) != (ssize_t)back_len) {
             free(lba0); free(hdr); free(bhdr); free(entries);
@@ -394,8 +386,7 @@ static int part_save(CFS *c) {
             return -1;
         }
 
-        gpt_build(lba0, hdr, entries, c->part_cache, c->part_n, sectors,
-                  oldprim + MBR_SECTOR_SIZE + MBR_SECTOR_SIZE);   /* old entries @LBA2 */
+        gpt_build(lba0, hdr, entries, c->part_cache, c->part_n, sectors);
 
         /* Backup header: same table, located at the last LBA and pointing at
          * the backup entry array (32 sectors before it). */
@@ -455,6 +446,14 @@ void cfs_part_invalidate(CFS *c) {
 int cfs_part_count(CFS *c) {
     if (!c || part_load(c) != 0) return -1;
     return c->part_n;
+}
+
+/* Which table is on disk, independent of how many partitions it holds.  A
+ * GPT with every entry deleted is still a GPT: the header at LBA1 (and its
+ * CRC) says so, which part_load already verified. */
+int cfs_part_table_kind(CFS *c) {
+    if (!c || part_load(c) != 0) return -1;
+    return c->part_kind;
 }
 
 int cfs_part_get(CFS *c, int idx, CfsPartition *out) {
@@ -523,8 +522,9 @@ static int ranges_overlap(uint64_t a0, uint64_t asz, uint64_t b0, uint64_t bsz) 
     return a0 <= b0 ? (b0 - a0 < asz) : (a0 - b0 < bsz);
 }
 
-int cfs_part_add(CFS *c, uint64_t start, uint64_t size,
-                 uint8_t mbr_type, const char *guid, int bootable) {
+static int part_add_common(CFS *c, uint64_t start, uint64_t size,
+                           uint8_t mbr_type, const char *guid, int bootable,
+                           uint64_t attrs) {
     if (!c || !(c->flags & CFS_RDWR)) return -1;
     if (part_load(c) != 0) return -1;
     if (c->part_kind == CFS_PART_NONE) return -2;   /* no table: run partlabel first */
@@ -580,6 +580,8 @@ int cfs_part_add(CFS *c, uint64_t start, uint64_t size,
         snprintf(p->type_str, sizeof(p->type_str), "%s", tn ? tn : "unknown");
     } else {
         p->is_gpt = 1;
+        /* Bit 2 is owned by `bootable`; the rest lands in the same save. */
+        p->attrs = attrs & ~4ULL;
         /* lowest free slot keeps GPT numbering stable across deletions */
         int slot = 1;
         for (;;) {
@@ -604,6 +606,17 @@ int cfs_part_add(CFS *c, uint64_t start, uint64_t size,
     c->part_n++;
     if (part_save(c) != 0) { cfs_part_invalidate(c); return -1; }
     return p->index;
+}
+
+int cfs_part_add(CFS *c, uint64_t start, uint64_t size,
+                 uint8_t mbr_type, const char *guid, int bootable) {
+    return part_add_common(c, start, size, mbr_type, guid, bootable, 0);
+}
+
+int cfs_part_add_attrs(CFS *c, uint64_t start, uint64_t size,
+                       uint8_t mbr_type, const char *guid, int bootable,
+                       uint64_t attrs) {
+    return part_add_common(c, start, size, mbr_type, guid, bootable, attrs);
 }
 
 int cfs_part_del(CFS *c, int idx) {

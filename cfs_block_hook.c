@@ -37,6 +37,9 @@ typedef struct {
     int      bootable;
     char     type_str[40];
     char     guid[37];
+    uint64_t attrs;      /* keep this mirror byte-for-byte in step with cfs.h:
+                          * cfs_part_get() writes the whole struct, and a
+                          * short copy overruns the caller's stack */
 } CfsPartition;
 extern CFS     *cfs_open(const char *p, int f);
 extern void     cfs_close(CFS *c);

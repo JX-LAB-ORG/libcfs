@@ -137,6 +137,15 @@ static uint32_t rr_time17(const uint8_t *p) {
     return ymd_to_time(y, mo, d, h, mi, s, (int)(int8_t)p[16]);
 }
 
+/* Volume modification time from the primary volume descriptor (the same
+ * 17-byte ECMA-119 format as the Rock Ridge TF long form).  The installer uses
+ * it as the filesystem timestamp so an install is a pure function of its
+ * input.  Returns 0 when the field is absent or unparsable. */
+uint32_t iso9660_volume_time(const IsoFs *fs) {
+    if (!fs || !fs->img || fs->sz < 16 * 2048 + 2048) return 0;
+    return rr_time17(fs->img + 16 * 2048 + 830);
+}
+
 /* ── Rock Ridge system-use parsing ─────────────────────────── */
 
 static void rr_name_reset(RRInfo *rr) { rr->name_len = 0; rr->name[0] = 0; }

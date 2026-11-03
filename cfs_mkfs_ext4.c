@@ -25,11 +25,17 @@ static int ext4_has_super(uint32_t g) {
     return 0;
 }
 
-static void uuid_gen(uint8_t out[16]) {
-    uint64_t t = (uint64_t)time(NULL);
-    uint32_t p = (uint32_t)getpid();
+/* Deterministic UUID: seeded by the filesystem's own timestamp, size and
+ * location instead of the clock and pid.  Two identical images must be
+ * byte-identical, and a UUID derived from time() breaks that. */
+static void uuid_gen(uint8_t out[16], uint32_t t, uint64_t size, uint64_t base) {
+    uint64_t h = 1469598103934665603ULL;
+    h = (h ^ (uint64_t)t)    * 1099511628211ULL;
+    h = (h ^ size)           * 1099511628211ULL;
+    h = (h ^ base)           * 1099511628211ULL;
+    uint64_t h2 = h * 1099511628211ULL ^ (size >> 32) ^ (base << 16);
     memset(out, 0, 16);
-    memcpy(out, &t, 8); memcpy(out + 8, &p, 4);
+    memcpy(out, &h, 8); memcpy(out + 8, &h2, 8);
     out[6] = (out[6] & 0x0F) | 0x40;
     out[8] = (out[8] & 0x3F) | 0x80;
 }
@@ -39,6 +45,13 @@ int cfs_mkfs_ext4(CFS *c, uint64_t disk_sz) {
 }
 
 int cfs_mkfs_ext4_at(CFS *c, uint64_t base_off, uint64_t size) {
+    return cfs_mkfs_ext4_at_time(c, base_off, size, (uint32_t)time(NULL));
+}
+
+/* Same formatter with the filesystem's timestamp supplied by the caller.  The
+ * installer passes the ISO's volume date, so the same ISO always produces the
+ * same image (the plain mkfs command passes the current time, as mkfs does). */
+int cfs_mkfs_ext4_at_time(CFS *c, uint64_t base_off, uint64_t size, uint32_t t) {
     if (!c || size < 262144) return -1;
 
     const uint32_t bs = 4096;
@@ -124,10 +137,10 @@ int cfs_mkfs_ext4_at(CFS *c, uint64_t base_off, uint64_t size) {
     /* ro_compat bits must all be defined features: an undefined bit makes
      * e2fsck refuse the filesystem outright ("unsupported feature"). */
     sb.s_feature_ro_compat= 0x0001 | 0x0002 | 0x0008 | 0x0020 | 0x0040;
-    uuid_gen(sb.s_uuid);
+    uuid_gen(sb.s_uuid, t, size, base_off);
     snprintf(sb.s_volume_name, 16, "cfs-disk");
     sb.s_desc_size   = 32;
-    sb.s_mkfs_time   = (uint32_t)time(NULL);
+    sb.s_mkfs_time   = t;
     sb.s_flags       = 0x0002;
     memcpy(img + 1024, &sb, sizeof(sb));
 
@@ -167,7 +180,7 @@ int cfs_mkfs_ext4_at(CFS *c, uint64_t base_off, uint64_t size) {
     ri.i_links_count= 2;
     ri.i_flags      = 0x00080000;
     ri.i_extra_isize= 32;
-    uint64_t now = (uint64_t)time(NULL);
+    uint64_t now = (uint64_t)t;
     ri.i_atime = (uint32_t)now; ri.i_ctime = (uint32_t)now;
     ri.i_mtime = (uint32_t)now; ri.i_crtime = (uint32_t)now;
     ri.i_blocks_lo = (bs + 511) / 512;

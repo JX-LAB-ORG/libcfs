@@ -40,4 +40,8 @@ int   iso9660_nfiles(const IsoFs *fs);
 int   iso9660_get(const IsoFs *fs, int i, IsoEntry *out);
 void  iso9660_close(IsoFs *fs);
 
+/* Volume modification time (POSIX seconds, UTC) from the primary volume
+ * descriptor; 0 if absent or unparsable.  Stable for a given image. */
+uint32_t iso9660_volume_time(const IsoFs *fs);
+
 #endif

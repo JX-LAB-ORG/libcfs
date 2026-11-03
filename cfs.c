@@ -2154,6 +2154,15 @@ ssize_t cfs_block_read(CFS *c, void *buf, size_t size, off_t offset) {
  * the block, which is what keeps a 4KB-at-a-time writer at one entry per 8MB
  * rather than one entry per write. */
 #define APPEND_OWN_BLOCK (1u << 20)
+/* Largest zero gap one write may materialise.  Block layout is gap-free, so
+ * writing at the end of a sparse device first fills every byte before it with
+ * zero blocks (chunked, and they compress to almost nothing).  That work is
+ * proportional to the gap, so a container that merely declares a huge device
+ * size must not be able to force an unbounded fill — but the gap is also the
+ * whole device size for the GPT live layout, which writes its backup table at
+ * the last LBA.  64GiB covers the disk images cfs targets (the spec asks for
+ * at least 8GiB) while bounding the fill to 8192 chunk-sized zero blocks. */
+#define BLOCK_MAX_PAD (64ULL << 30)
 #define PEND_MAX 128              /* pending-patch slots per write (<=2 touched) */
 /* Sentinel for "this pending entry is a new block, not a patch".
  * It used to be PEND_MAX, which is also a perfectly ordinary block index: once
@@ -2559,7 +2568,7 @@ static int cfs_block_write_impl(CFS *c, const void *buf, size_t size, off_t offs
              * write produced a block of BLOCK_CHUNK + size, contradicting the
              * "no block exceeds BLOCK_CHUNK" invariant this branch exists to
              * uphold.  A full chunk of zeros belongs in its own block. */
-            if (pad > (1ULL << 30)) { errno = ENOSPC; return -1; }
+            if (pad > BLOCK_MAX_PAD) { errno = ENOSPC; return -1; }
             uint8_t *z = calloc(1, BLOCK_CHUNK);
             if (!z) return -1;
             uint64_t left = pad, at = cur_end;

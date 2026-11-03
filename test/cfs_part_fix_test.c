@@ -10,6 +10,12 @@
  *   f7 mkfs/install -p N honours N and caps GPT at the last usable LBA
  *   f8 EOF/zero-length part reads, 1MiB alignment warning, add overflow
  *   f9 install requires a layout; --bare/--live/--live --persistent
+ *   f10 --live GPT works past the old 1GiB zero-pad cap (2G disk)
+ *   f11 a signed size is refused before any output is created
+ *   f12 --persistent MiB rounding overflow is refused before output
+ *   f13 partlist names the table from the GPT header, not partition 1
+ *   f14 the minimum-disk diagnostic states the real minimum
+ *   f15 GPT attributes land in the save that creates the partition
  *
  * The block-hook test re-executes this binary with LD_PRELOAD set: the child
  * only opens /dev/vda1 and prints the syscall results, the parent checks that
@@ -30,6 +36,7 @@
 #include <sys/wait.h>
 #include <linux/fs.h>
 #include <sys/ioctl.h>
+#include <time.h>
 
 /* Also compiled against the pre-fix header when checking that these tests
  * fail on a pristine tree. */
@@ -81,6 +88,10 @@ static uint32_t crc32_calc(const void *data, size_t n) {
 
 static uint32_t le32r(const uint8_t *p) {
     return (uint32_t)p[0] | ((uint32_t)p[1] << 8) | ((uint32_t)p[2] << 16) | ((uint32_t)p[3] << 24);
+}
+
+static uint64_t le64r(const uint8_t *p) {
+    return (uint64_t)le32r(p) | ((uint64_t)le32r(p + 4) << 32);
 }
 
 /* ── child mode for the block-hook test ────────────────────────── */
@@ -410,6 +421,40 @@ static int run_tool(char *const argv[]) {
     return WIFEXITED(status) ? WEXITSTATUS(status) : -1;
 }
 
+/* Same, but stdout and stderr both land in `out` so a message can be checked.
+ * Reads until EOF (the diagnostic is small, but a full pipe would block the
+ * child rather than truncate it). */
+static int run_tool_capture(char *const argv[], char *out, size_t cap) {
+    int pfd[2];
+    if (pipe(pfd) != 0) return -1;
+    pid_t pid = fork();
+    if (pid == 0) {
+        close(pfd[0]);
+        dup2(pfd[1], 1);
+        dup2(pfd[1], 2);
+        close(pfd[1]);
+        execv(tool, argv);
+        _exit(127);
+    }
+    close(pfd[1]);
+    size_t used = 0;
+    for (;;) {
+        if (used + 1 >= cap) {          /* keep draining, keep what fits */
+            char sink[256];
+            if (read(pfd[0], sink, sizeof(sink)) <= 0) break;
+            continue;
+        }
+        ssize_t n = read(pfd[0], out + used, cap - used - 1);
+        if (n <= 0) break;
+        used += (size_t)n;
+    }
+    out[used] = 0;
+    close(pfd[0]);
+    int status = 0;
+    if (pid < 0 || waitpid(pid, &status, 0) != pid) return -1;
+    return WIFEXITED(status) ? WEXITSTATUS(status) : -1;
+}
+
 /* ── f7: mkfs/install -p N ─────────────────────────────────────── */
 static void test_mkfs_install_pn(void) {
     printf("[f7] mkfs/install -p N honours N and the GPT usable end\n");
@@ -675,6 +720,273 @@ static void test_smaller(void) {
     unlink(path);
 }
 
+/* ── f10: --live past the old 1GiB pad cap ─────────────────────── */
+static void test_large_live(void) {
+    printf("[f10] --live GPT works on a 2G disk (pad was capped at 1GiB)\n");
+    static char out[600], isopath[600];
+    snprintf(out, sizeof(out), "%s.live2g", path);
+    snprintf(isopath, sizeof(isopath), "%s.live2g.iso", path);
+    size_t isz = write_test_iso(isopath);
+    CHECK(isz > 0, "build test ISO (%zu B)", isz);
+    if (!isz) return;
+
+    struct timespec t0, t1;
+    clock_gettime(CLOCK_MONOTONIC, &t0);
+    char *live[] = { tool, "install", isopath, "2G", out, "--live", NULL };
+    int rc = run_tool(live);
+    clock_gettime(CLOCK_MONOTONIC, &t1);
+    double secs = (double)(t1.tv_sec - t0.tv_sec) +
+                  (double)(t1.tv_nsec - t0.tv_nsec) / 1e9;
+
+    CHECK(rc == 0, "install --live on 2G succeeds (rc=%d)", rc);
+    CHECK(file_exists(out), "the 2G image exists");
+    if (rc == 0) {
+        CFS *c = cfs_open(out, CFS_RDONLY);
+        CHECK(c != NULL, "open 2G image");
+        if (c) {
+            CfsPartition p;
+            uint64_t attrs = 0;
+            uint64_t sectors = cfs_block_size(c) / 512;
+            CHECK(cfs_block_size(c) == (2ULL << 30), "declared size is 2G");
+            CHECK(cfs_part_table_kind(c) == CFS_PART_GPT, "table is GPT");
+            CHECK(cfs_part_get(c, 1, &p) == 0 && p.is_gpt, "partition 1 is GPT");
+            CHECK(p.start == (1ULL << 20), "system partition starts at 1MiB");
+            CHECK(p.start + p.size <= (sectors - GPT_LAST_USABLE_RESERVE + 1) * 512,
+                  "system partition ends before the backup GPT");
+            CHECK(ext4_magic_at(c, &p), "system partition holds ext4");
+            CHECK(cfs_part_attr_get(c, 1, &attrs) == 0 && (attrs & GPT_ATTR_READ_ONLY),
+                  "system partition is read-only");
+            CHECK(gpt_backup_valid(c), "backup GPT is valid at the end of the 2G disk");
+            cfs_close(c);
+        }
+        struct stat st;
+        if (stat(out, &st) == 0) {
+            CHECK(st.st_size > 0 && st.st_size < (16LL << 20),
+                  "the container stays small (sparse/compressed): %lld bytes",
+                  (long long)st.st_size);
+            printf("      2G live install: %.2f s, container %lld bytes\n",
+                   secs, (long long)st.st_size);
+        }
+    }
+    unlink(out);
+    unlink(isopath);
+}
+
+/* ── f11: signed sizes ─────────────────────────────────────────── */
+static void test_signed_sizes(void) {
+    printf("[f11] signed sizes are refused before anything is created\n");
+    static char out[600], isopath[600];
+    snprintf(out, sizeof(out), "%s.signed", path);
+    snprintf(isopath, sizeof(isopath), "%s.signed.iso", path);
+    size_t isz = write_test_iso(isopath);
+    CHECK(isz > 0, "build test ISO (%zu B)", isz);
+    if (!isz) return;
+
+    /* strtoull skips leading whitespace and accepts a sign; each of these
+     * used to become a huge unsigned size (or, with '-', UINT64_MAX). */
+    const char *bad_persist[] = {
+        " -1", " -18446744073709551615", "+16M", "\t-5", "   +1048576"
+    };
+    for (size_t i = 0; i < sizeof(bad_persist) / sizeof(bad_persist[0]); i++) {
+        unlink(out);
+        char *argv[] = { tool, "install", isopath, "64M", out, "--live",
+                         "--persistent", (char *)bad_persist[i], NULL };
+        char msg[2048] = "";
+        int rc = run_tool_capture(argv, msg, sizeof(msg));
+        CHECK(rc != 0, "--persistent '%s' refused (rc=%d)", bad_persist[i], rc);
+        CHECK(strstr(msg, "bad --persistent size") != NULL,
+              "the message names the bad --persistent size");
+        CHECK(!file_exists(out), "no output created for --persistent '%s'", bad_persist[i]);
+    }
+
+    /* The install size itself goes through the same parser. */
+    unlink(out);
+    char *arg[] = { tool, "install", isopath, " -64M", out, "--live", NULL };
+    char msg[2048] = "";
+    int rc = run_tool_capture(arg, msg, sizeof(msg));
+    CHECK(rc != 0, "install size ' -64M' refused (rc=%d)", rc);
+    CHECK(strstr(msg, "bad size") != NULL, "the message names the bad size");
+    CHECK(!file_exists(out), "no output created for a signed install size");
+
+    /* A refused install must not destroy an existing file at the output
+     * path (the installer builds a temporary file and renames on success). */
+    FILE *f = fopen(out, "wb");
+    if (f) { fputs("keep-me", f); fclose(f); }
+    char *argv[] = { tool, "install", isopath, "64M", out, "--live",
+                     "--persistent", " -1", NULL };
+    run_tool(argv);
+    char kept[16] = "";
+    f = fopen(out, "rb");
+    if (f) { size_t n = fread(kept, 1, sizeof(kept) - 1, f); kept[n] = 0; fclose(f); }
+    CHECK(!strcmp(kept, "keep-me"), "a failed install leaves the old output untouched");
+    unlink(out);
+    unlink(isopath);
+}
+
+/* ── f12: --persistent MiB-rounding overflow ───────────────────── */
+static void test_persist_overflow(void) {
+    printf("[f12] --persistent MiB rounding overflow is refused before output\n");
+    static char out[600], isopath[600];
+    snprintf(out, sizeof(out), "%s.povf", path);
+    snprintf(isopath, sizeof(isopath), "%s.povf.iso", path);
+    size_t isz = write_test_iso(isopath);
+    CHECK(isz > 0, "build test ISO (%zu B)", isz);
+    if (!isz) return;
+
+    /* UINT64_MAX - (1MiB-1) is the last value that rounds without wrapping. */
+    const char *over[] = { "18446744073709551615", "18446744073708503041" };
+    for (size_t i = 0; i < sizeof(over) / sizeof(over[0]); i++) {
+        unlink(out);
+        char *argv[] = { tool, "install", isopath, "64M", out, "--live",
+                         "--persistent", (char *)over[i], NULL };
+        char msg[2048] = "";
+        int rc = run_tool_capture(argv, msg, sizeof(msg));
+        CHECK(rc != 0, "--persistent %s refused (rc=%d)", over[i], rc);
+        CHECK(strstr(msg, "too large") != NULL, "the message says the size overflows");
+        CHECK(!file_exists(out), "no output created for --persistent %s", over[i]);
+    }
+
+    /* The last non-wrapping value is still refused (it cannot fit); the point
+     * is that it takes the room error, not a wrapped-to-zero success. */
+    unlink(out);
+    char *argv[] = { tool, "install", isopath, "64M", out, "--live",
+                     "--persistent", "18446744073708503040", NULL };
+    char msg[2048] = "";
+    int rc = run_tool_capture(argv, msg, sizeof(msg));
+    CHECK(rc != 0, "the largest non-overflowing size is refused (rc=%d)", rc);
+    CHECK(!file_exists(out), "no output created for a huge but non-overflowing size");
+    unlink(isopath);
+}
+
+/* ── f13: partlist names the table from the GPT header ─────────── */
+static void test_partlist_kind(void) {
+    printf("[f13] partlist reads the table type from the GPT header\n");
+    static char out[600], isopath[600];
+    snprintf(out, sizeof(out), "%s.plist", path);
+    snprintf(isopath, sizeof(isopath), "%s.plist.iso", path);
+    size_t isz = write_test_iso(isopath);
+    CHECK(isz > 0, "build test ISO (%zu B)", isz);
+    if (!isz) return;
+
+    char *live[] = { tool, "install", isopath, "64M", out, "--live", NULL };
+    CHECK(run_tool(live) == 0, "install --live succeeds");
+    /* The free tail after the MiB-aligned system partition is the region
+     * between its end (63MiB) and the last usable LBA. */
+    char *add[] = { tool, "partadd", out, "linux", "129024", "131037", NULL };
+    CHECK(run_tool(add) == 0, "partadd creates partition 2 in the free tail");
+
+    char msg[2048] = "";
+    CHECK(run_tool_capture((char *[]){ tool, "partlist", out, NULL }, msg, sizeof(msg)) == 0,
+          "partlist runs");
+    CHECK(strstr(msg, "Partition table: gpt") != NULL, "two-partition GPT says gpt");
+
+    char *del[] = { tool, "partdel", out, "1", NULL };
+    CHECK(run_tool(del) == 0, "partdel 1 succeeds");
+    msg[0] = 0;
+    CHECK(run_tool_capture((char *[]){ tool, "partlist", out, NULL }, msg, sizeof(msg)) == 0,
+          "partlist after partdel runs");
+    CHECK(strstr(msg, "Partition table: gpt") != NULL,
+          "after partdel 1 the disk is still reported as gpt (got: %s)", msg);
+    CHECK(strstr(msg, "1007.5K") != NULL || strstr(msg, "linux") != NULL,
+          "the remaining partition is still listed");
+
+    /* Deleting the last entry leaves a valid, empty GPT; the header still
+     * says GPT even though there is no partition 1. */
+    char *del2[] = { tool, "partdel", out, "2", NULL };
+    CHECK(run_tool(del2) == 0, "partdel 2 succeeds");
+    msg[0] = 0;
+    run_tool_capture((char *[]){ tool, "partlist", out, NULL }, msg, sizeof(msg));
+    CHECK(strstr(msg, "Partition table: gpt") != NULL,
+          "an empty but valid GPT is still reported as gpt");
+    unlink(out);
+    unlink(isopath);
+}
+
+/* ── f14: the minimum-size diagnostic ──────────────────────────── */
+static void test_min_diag(void) {
+    printf("[f14] the minimum-disk diagnostic states the real minimum\n");
+    static char out[600], isopath[600];
+    snprintf(out, sizeof(out), "%s.mindiag", path);
+    snprintf(isopath, sizeof(isopath), "%s.mindiag.iso", path);
+    size_t isz = write_test_iso(isopath);
+    CHECK(isz > 0, "build test ISO (%zu B)", isz);
+    if (!isz) return;
+
+    char msg[2048] = "";
+    char *gpt[] = { tool, "install", isopath, "4M", out, "--live", NULL };
+    int rc = run_tool_capture(gpt, msg, sizeof(msg));
+    CHECK(rc != 0, "4M --live is refused");
+    CHECK(strstr(msg, "5260288") != NULL,
+          "the GPT diagnostic states the real minimum (got: %s)", msg);
+    CHECK(strstr(msg, "GPT") != NULL, "the GPT diagnostic names GPT");
+    CHECK(strstr(msg, "8MB") == NULL, "the old wrong 'min 8MB' is gone");
+    CHECK(!file_exists(out), "no output for a too-small disk");
+
+    msg[0] = 0;
+    char *mbr[] = { tool, "install", isopath, "4M", out, "--live", "--mbr", NULL };
+    rc = run_tool_capture(mbr, msg, sizeof(msg));
+    CHECK(rc != 0, "4M --live --mbr is refused");
+    CHECK(strstr(msg, "5260288") != NULL, "the MBR diagnostic states the same minimum");
+    CHECK(strstr(msg, "MBR") != NULL, "the MBR diagnostic names MBR");
+    CHECK(strstr(msg, "GPT") == NULL, "--live --mbr does not claim GPT");
+
+    /* The stated minimum must actually work, and one byte less must not. */
+    unlink(out);
+    char *exact[] = { tool, "install", isopath, "5260288", out, "--live", NULL };
+    CHECK(run_tool(exact) == 0, "the stated minimum (5,260,288 B) succeeds");
+    CFS *c = cfs_open(out, CFS_RDONLY);
+    CHECK(c != NULL, "open the minimum-size image");
+    if (c) {
+        CfsPartition p;
+        CHECK(cfs_part_get(c, 1, &p) == 0, "minimum-size disk has partition 1");
+        CHECK(p.size == (4ULL << 20), "the system partition is exactly 4MiB");
+        cfs_close(c);
+    }
+    unlink(out);
+    char *under[] = { tool, "install", isopath, "5260287", out, "--live", NULL };
+    CHECK(run_tool(under) != 0, "one byte below the minimum is refused");
+    CHECK(!file_exists(out), "no output one byte below the minimum");
+    unlink(isopath);
+}
+
+/* ── f15: attributes are part of the creating save ─────────────── */
+static void test_attr_same_save(void) {
+    printf("[f15] GPT attributes land in the save that creates the entry\n");
+    CFS *c = mk_disk(8ULL << 20);
+    CHECK(c != NULL, "create");
+    if (!c) return;
+    CHECK(cfs_part_label(c, CFS_PART_GPT) == 0, "label gpt");
+    CHECK(cfs_part_add_attrs(c, 1ULL << 20, 1ULL << 20, MBR_TYPE_LINUX, NULL, 0,
+                             GPT_ATTR_READ_ONLY) == 1, "add p1 with read-only");
+
+    uint8_t tbl[GPT_TABLE_BYTES];
+    CHECK(cfs_block_read(c, tbl, sizeof(tbl), 0) == (ssize_t)sizeof(tbl),
+          "read the primary table");
+    uint64_t a1 = le64r(tbl + 2 * MBR_SECTOR_SIZE + GPT_ENTRY_ATTRS_OFF);
+    CHECK(a1 & GPT_ATTR_READ_ONLY,
+          "the read-only bit is in the same save that created p1 (attrs=0x%llx)",
+          (unsigned long long)a1);
+    CHECK(gpt_backup_valid(c), "the backup entry array carries it too");
+
+    CHECK(cfs_part_add(c, 3ULL << 20, 1ULL << 20, MBR_TYPE_LINUX, NULL, 0) == 2,
+          "plain add p2");
+    CHECK(cfs_block_read(c, tbl, sizeof(tbl), 0) == (ssize_t)sizeof(tbl),
+          "re-read the primary table");
+    uint64_t a2 = le64r(tbl + 2 * MBR_SECTOR_SIZE + GPT_ENTRY_SIZE + GPT_ENTRY_ATTRS_OFF);
+    CHECK(!(a2 & GPT_ATTR_READ_ONLY), "p2 has no read-only bit");
+    a1 = le64r(tbl + 2 * MBR_SECTOR_SIZE + GPT_ENTRY_ATTRS_OFF);
+    CHECK(a1 & GPT_ATTR_READ_ONLY, "p1 keeps the bit across the next save");
+
+    /* A rebuild (parttype) keeps it as well. */
+    CHECK(cfs_part_type(c, 1, MBR_TYPE_LINUX, NULL, 0) == 0, "retag p1");
+    CHECK(cfs_block_read(c, tbl, sizeof(tbl), 0) == (ssize_t)sizeof(tbl),
+          "read the rebuilt table");
+    a1 = le64r(tbl + 2 * MBR_SECTOR_SIZE + GPT_ENTRY_ATTRS_OFF);
+    CHECK(a1 & GPT_ATTR_READ_ONLY, "the read-only bit survives a table rebuild");
+    cfs_close(c);
+    unlink(path);
+}
+
 static const char *only = NULL;
 static int want(const char *id) { return !only || !strcmp(only, id); }
 
@@ -692,6 +1004,12 @@ int main(int argc, char **argv) {
     if (want("f7")) test_mkfs_install_pn();
     if (want("f8")) test_smaller();
     if (want("f9")) test_install_layouts();
+    if (want("f10")) test_large_live();
+    if (want("f11")) test_signed_sizes();
+    if (want("f12")) test_persist_overflow();
+    if (want("f13")) test_partlist_kind();
+    if (want("f14")) test_min_diag();
+    if (want("f15")) test_attr_same_save();
 
     printf("\n=== %d failures ===\n", failed);
     return failed ? 1 : 0;

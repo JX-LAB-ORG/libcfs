@@ -4,6 +4,7 @@
 
 #define _POSIX_C_SOURCE 200809L
 #include "iso_mk.h"
+#include "scratch.h"
 #include "ext2_read.h"
 #include "../cfs.h"
 #include <stdio.h>
@@ -130,8 +131,8 @@ static void run_case(const char *tag, CFS *c, uint64_t base, uint64_t psize,
 int main(void) {
     /* case A: bare-disk install (no partition table) */
     {
-        unlink("/tmp/inst_a.cfs");
-        CFS *c = cfs_create("/tmp/inst_a.cfs");
+        unlink(scratch_path("inst_a.cfs"));
+        CFS *c = cfs_create(scratch_path("inst_a.cfs"));
         CHECK(c != NULL, "open A");
         if (!c) return 1;
 
@@ -154,7 +155,7 @@ int main(void) {
 
         /* reopen: install must be persistent */
         cfs_close(c);
-        c = cfs_open("/tmp/inst_a.cfs", CFS_RDWR);
+        c = cfs_open(scratch_path("inst_a.cfs"), CFS_RDWR);
         CHECK(c != NULL, "reopen A");
         if (c) {
             uint8_t *img = read_part(c, 0, 32 * 1024 * 1024);
@@ -167,13 +168,13 @@ int main(void) {
             cfs_close(c);
         }
         free(bl2); free(fip); free(empty); free(app); free(deep);
-        unlink("/tmp/inst_a.cfs");
+        unlink(scratch_path("inst_a.cfs"));
     }
 
     /* case B: partitioned install (MBR, partition 1 at 1MB) */
     {
-        unlink("/tmp/inst_b.cfs");
-        CFS *c = cfs_create("/tmp/inst_b.cfs");
+        unlink(scratch_path("inst_b.cfs"));
+        CFS *c = cfs_create(scratch_path("inst_b.cfs"));
         CHECK(c != NULL, "open B");
         if (!c) return 1;
         cfs_block_resize(c, 33 * 1024 * 1024);
@@ -194,13 +195,13 @@ int main(void) {
         run_case("B", c, 1024 * 1024, 32 * 1024 * 1024, files, 2, paths, sizes, datas);
         cfs_close(c);
         free(boot); free(cfg);
-        unlink("/tmp/inst_b.cfs");
+        unlink(scratch_path("inst_b.cfs"));
     }
 
     /* case C: large directory (directory growth, multi-block dirs) */
     {
-        unlink("/tmp/inst_c.cfs");
-        CFS *c = cfs_create("/tmp/inst_c.cfs");
+        unlink(scratch_path("inst_c.cfs"));
+        CFS *c = cfs_create(scratch_path("inst_c.cfs"));
         CHECK(c != NULL, "open C");
         if (!c) return 1;
 
@@ -224,7 +225,7 @@ int main(void) {
         run_case("C", c, 0, 32 * 1024 * 1024, files, NF, paths, sizes, datas);
         cfs_close(c);
         for (int i = 0; i < NF; i++) free(datas[i]);
-        unlink("/tmp/inst_c.cfs");
+        unlink(scratch_path("inst_c.cfs"));
     }
 
     /* case D: a disk whose block table reaches past the old sentinel.
@@ -238,15 +239,15 @@ int main(void) {
      * large amount of data: the container is written sparse, the blocks are
      * zero runs, and the check is that the disk is still a disk afterwards. */
     {
-        unlink("/tmp/inst_d.cfs");
-        CFS *c = cfs_create("/tmp/inst_d.cfs");
+        unlink(scratch_path("inst_d.cfs"));
+        CFS *c = cfs_create(scratch_path("inst_d.cfs"));
         CHECK(c != NULL, "open D");
         if (c) {
             int rc = cfs_mkfs_ext4(c, 1200ULL * 1024 * 1024);
             CHECK(rc == 0, "D: mkfs ext4 1200M (rc=%d)", rc);
             cfs_close(c);
 
-            c = cfs_open("/tmp/inst_d.cfs", CFS_RDONLY);
+            c = cfs_open(scratch_path("inst_d.cfs"), CFS_RDONLY);
             CHECK(c != NULL, "D: reopen");
             if (c) {
                 uint8_t sb[64];
@@ -256,7 +257,7 @@ int main(void) {
                       "D: ext4 magic (got %02x%02x)", sb[0], sb[1]);
                 cfs_close(c);
             }
-            unlink("/tmp/inst_d.cfs");
+            unlink(scratch_path("inst_d.cfs"));
         }
     }
 
@@ -271,8 +272,8 @@ int main(void) {
      * ISO install failed.  130MB is the smallest payload that must take
      * more than one extent. */
     {
-        unlink("/tmp/inst_e.cfs");
-        CFS *c = cfs_create("/tmp/inst_e.cfs");
+        unlink(scratch_path("inst_e.cfs"));
+        CFS *c = cfs_create(scratch_path("inst_e.cfs"));
         CHECK(c != NULL, "open E");
         if (c) {
             size_t biglen = 130u << 20;
@@ -290,7 +291,7 @@ int main(void) {
                 free(big);
             }
             cfs_close(c);
-            unlink("/tmp/inst_e.cfs");
+            unlink(scratch_path("inst_e.cfs"));
         }
     }
 
@@ -302,8 +303,8 @@ int main(void) {
      * and one symlink target is longer than the 60-byte fast-symlink limit,
      * so both the inline and block symlink forms are exercised. */
     {
-        unlink("/tmp/inst_f.cfs");
-        CFS *c = cfs_create("/tmp/inst_f.cfs");
+        unlink(scratch_path("inst_f.cfs"));
+        CFS *c = cfs_create(scratch_path("inst_f.cfs"));
         CHECK(c != NULL, "open F");
         if (c) {
             const char *cename =
@@ -354,8 +355,51 @@ int main(void) {
             }
             cfs_close(c);
             free(mod); free(rc); free(lng);
-            unlink("/tmp/inst_f.cfs");
+            unlink(scratch_path("inst_f.cfs"));
         }
+    }
+
+    /* case G: installing the same ISO twice must produce the same bytes.
+     *
+     * The formatter used time() for the superblock, the root inode and the
+     * filesystem UUID, and the installer used it as the fallback timestamp,
+     * so two installs of one ISO differed by a handful of bytes (and, after
+     * compression, by size).  A build that cannot be reproduced cannot be
+     * audited, so the timestamp now comes from the ISO's volume date. */
+    {
+        unlink(scratch_path("inst_g1.cfs"));
+        unlink(scratch_path("inst_g2.cfs"));
+        size_t isz = 0;
+        uint8_t *a = mk_content(5000, 11), *b = mk_content(100, 12);
+        IsoMkEntry files[] = {
+            {"one.bin", a, 5000, 0},
+            {"sub/two.bin", b, 100, 0},
+        };
+        uint8_t *iso = iso_mk_build(files, 2, "FW", &isz);
+        CHECK(iso != NULL, "G: load ISO");
+        uint64_t psize = 32u << 20;
+        uint8_t *img1 = NULL, *img2 = NULL;
+        if (iso) {
+            for (int pass = 0; pass < 2; pass++) {
+                const char *p = pass ? scratch_path("inst_g2.cfs") : scratch_path("inst_g1.cfs");
+                CFS *c = cfs_create(p);
+                CHECK(c != NULL, "G: create container");
+                if (!c) break;
+                int rc = cfs_mkfs_ext4_install(c, 0, psize, iso, isz);
+                CHECK(rc == 0, "G: install pass %d (rc=%d)", pass, rc);
+                uint8_t **dst = pass ? &img2 : &img1;
+                *dst = read_part(c, 0, psize);
+                cfs_close(c);
+            }
+            if (img1 && img2) {
+                CHECK(memcmp(img1, img2, psize) == 0,
+                      "G: two installs of one ISO are byte-identical");
+            }
+            free(img1); free(img2); free(iso);
+        }
+        free(a); free(b);
+        unlink(scratch_path("inst_g1.cfs"));
+        unlink(scratch_path("inst_g2.cfs"));
     }
 
     printf(failures ? "=== %d FAILURES ===\n" : "=== 0 failures ===\n", failures);
