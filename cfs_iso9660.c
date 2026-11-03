@@ -58,6 +58,13 @@ struct IsoFs {
     int           has_root_meta;
     uint16_t      root_mode;
     uint32_t      root_mtime, root_uid, root_gid;
+    /* El Torito boot catalog.  boot_state: 0 = no boot record, 1 = parsed,
+     * -1 = boot record found but the catalog is malformed. */
+    int           boot_state;
+    int           boot_has_rec;
+    uint32_t      boot_catalog_lba;
+    IsoBootEntry *boot_entries;
+    int           nboot;
 };
 
 typedef struct {
@@ -710,6 +717,129 @@ static int walk_dir(IsoFs *fs, uint64_t extent, uint64_t dsize,
     return 0;
 }
 
+/* ── El Torito boot catalog ─────────────────────────────────────────────
+ *
+ * The boot record volume descriptor (ECMA-119 type 0) names a catalog
+ * sector.  Its first 32 bytes are the validation entry, the next 32 the
+ * initial/default boot entry, and the rest is a chain of section header
+ * entries (0x90 = last, 0x91 = more) each followed by its entries.  The
+ * catalog is one 2048-byte sector, so every offset below is bounded by
+ * min(that sector, the image).  A malformed catalog never affects the
+ * file walk: it only makes the boot API return -1. */
+#define BOOT_DESC_MAX        64     /* volume descriptors scanned (bounded) */
+#define BOOT_CATALOG_SIZE    2048u  /* El Torito: one logical block */
+#define BOOT_ENT_SIZE        32u
+#define BOOT_CATALOG_LBA_OFF 0x47
+
+/* Parse one 32-byte catalog entry.  Returns 0 and fills *out when the
+ * entry's image range lies inside the image; -1 otherwise (an entry that
+ * points outside is skipped, not fatal to the catalog). */
+static int boot_catalog_entry(const IsoFs *fs, const uint8_t *e, int section,
+                              uint8_t platform, IsoBootEntry *out) {
+    uint32_t lba = rd32(e + 8);
+    uint16_t sc  = rd_both16(e + 6);       /* LE half: catalog is LE-only */
+    uint64_t off = (uint64_t)lba * ISO_SECT;
+    uint64_t size = (uint64_t)sc * 512u;
+
+    if (off >= fs->sz) return -1;
+    if (size > fs->sz - off) return -1;
+
+    memset(out, 0, sizeof(*out));
+    out->platform     = platform;
+    out->bootable     = (e[0] == 0x88);
+    out->media_type   = e[1];
+    out->system_type  = e[4];
+    out->load_segment = rd_both16(e + 2);  /* LE half (0 = 0x07C0) */
+    out->sector_count = sc;
+    out->image_lba    = lba;
+    out->image_offset = off;
+    out->image_size   = size;
+    out->section      = section;
+    return 0;
+}
+
+/* Parse the catalog at lba.  Sets fs->boot_entries/nboot on success and
+ * returns 0; returns -1 (leaving no entries) if it is malformed. */
+static int boot_catalog_parse(IsoFs *fs, uint32_t lba) {
+    /* The system area (LBA 0..15) cannot hold a catalog; LBA 0 is the
+     * location a truncated/never-written boot record points at. */
+    if (lba < 16) return -1;
+    uint64_t off = (uint64_t)lba * ISO_SECT;
+    if (off >= fs->sz || fs->sz - off < BOOT_ENT_SIZE) return -1;
+    const uint8_t *cat = fs->img + off;
+
+    /* Validation entry: header id 1, 0x55AA signature at the end, and the
+     * 16-bit word checksum over all 32 bytes must be zero. */
+    if (cat[0] != 0x01 || cat[30] != 0x55 || cat[31] != 0xAA) return -1;
+    uint32_t sum = 0;
+    for (int i = 0; i < 32; i += 2)
+        sum += (uint32_t)cat[i] | ((uint32_t)cat[i + 1] << 8);
+    if ((sum & 0xFFFFu) != 0) return -1;
+
+    /* The initial/default entry is mandatory; a catalog truncated after
+     * the validation entry has no usable entries. */
+    if (fs->sz - off < 2 * BOOT_ENT_SIZE) return -1;
+
+    size_t cat_bytes = BOOT_CATALOG_SIZE;
+    if (cat_bytes > fs->sz - off) cat_bytes = fs->sz - off;
+
+    IsoBootEntry *ents = calloc(BOOT_CATALOG_SIZE / BOOT_ENT_SIZE,
+                                sizeof(*ents));
+    if (!ents) return -1;
+    int n = 0;
+    uint8_t platform = cat[1];
+
+    if (boot_catalog_entry(fs, cat + BOOT_ENT_SIZE, 0, platform, &ents[n]) == 0)
+        n++;
+
+    size_t k = 2 * BOOT_ENT_SIZE;
+    int section = 0;
+    while (k + BOOT_ENT_SIZE <= cat_bytes) {
+        const uint8_t *h = cat + k;
+        /* 0x90 = final section, 0x91 = another follows.  Anything else is
+         * padding (zeros) or a foreign layout: stop here. */
+        if (h[0] != 0x90 && h[0] != 0x91) break;
+        uint16_t cnt = rd_both16(h + 2);
+        size_t estart = k + BOOT_ENT_SIZE;
+        size_t avail = cat_bytes - estart;
+        /* A count that cannot fit in the catalog sector means the layout
+         * is bogus; entries beyond it cannot be trusted, so stop.  Keep
+         * whatever was already parsed. */
+        if ((size_t)cnt > avail / BOOT_ENT_SIZE) break;
+        section++;
+        for (uint16_t j = 0; j < cnt; j++) {
+            if (boot_catalog_entry(fs, cat + estart + (size_t)j * BOOT_ENT_SIZE,
+                                   section, h[1], &ents[n]) == 0)
+                n++;
+        }
+        k = estart + (size_t)cnt * BOOT_ENT_SIZE;
+        if (h[0] == 0x90) break;           /* last section */
+    }
+
+    fs->boot_entries = ents;
+    fs->nboot = n;
+    return 0;
+}
+
+/* Scan the volume descriptor set for an El Torito boot record. */
+static void boot_scan(IsoFs *fs) {
+    fs->boot_state = 0;
+    for (uint64_t sec = 16; sec < 16 + BOOT_DESC_MAX; sec++) {
+        uint64_t off = sec * ISO_SECT;
+        if (off + ISO_SECT > fs->sz) break;
+        const uint8_t *d = fs->img + off;
+        if (d[0] == 255) break;            /* set terminator */
+        if (d[0] == 0 && !memcmp(d + 1, "CD001", 5) && d[6] == 1 &&
+            !memcmp(d + 7, "EL TORITO SPECIFICATION", 23)) {
+            fs->boot_has_rec = 1;
+            fs->boot_catalog_lba = rd32(d + BOOT_CATALOG_LBA_OFF);
+            fs->boot_state = (boot_catalog_parse(fs, fs->boot_catalog_lba) == 0)
+                             ? 1 : -1;
+            return;
+        }
+    }
+}
+
 IsoFs *iso9660_open(const uint8_t *img, size_t sz) {
     if (!img || sz < 17 * ISO_SECT) return NULL;
     const uint8_t *pvd = img + PVD_OFF;
@@ -731,6 +861,7 @@ IsoFs *iso9660_open(const uint8_t *img, size_t sz) {
         iso9660_close(fs);
         return NULL;
     }
+    boot_scan(fs);                    /* El Torito; failures are non-fatal */
     return fs;
 }
 
@@ -752,6 +883,47 @@ int iso9660_get(const IsoFs *fs, int i, IsoEntry *out) {
     return 0;
 }
 
+int iso9660_boot_count(const IsoFs *fs) {
+    if (!fs) return -1;
+    if (fs->boot_state < 0) return -1;
+    return fs->nboot;
+}
+
+int iso9660_boot_entry(const IsoFs *fs, int i, IsoBootEntry *out) {
+    if (!fs || !out || fs->boot_state < 0 || i < 0 || i >= fs->nboot)
+        return -1;
+    *out = fs->boot_entries[i];
+    return 0;
+}
+
+int iso9660_boot_catalog_lba(const IsoFs *fs, uint32_t *lba) {
+    if (!fs || !fs->boot_has_rec) return -1;
+    if (lba) *lba = fs->boot_catalog_lba;
+    return 0;
+}
+
+int iso9660_boot_image(const IsoFs *fs, int i,
+                       const uint8_t **data, size_t *len) {
+    if (!fs || fs->boot_state < 0 || i < 0 || i >= fs->nboot) return -1;
+    const IsoBootEntry *e = &fs->boot_entries[i];
+    if (e->image_offset > fs->sz ||
+        e->image_size > fs->sz - e->image_offset)
+        return -1;
+    if (data) *data = fs->img + e->image_offset;
+    if (len)  *len = (size_t)e->image_size;
+    return 0;
+}
+
+const char *iso9660_boot_platform_name(uint8_t platform) {
+    switch (platform) {
+    case ISO_BOOT_PLATFORM_X86: return "x86 BIOS";
+    case ISO_BOOT_PLATFORM_PPC: return "PowerPC";
+    case ISO_BOOT_PLATFORM_MAC: return "Mac";
+    case ISO_BOOT_PLATFORM_EFI: return "EFI";
+    default:                    return "unknown";
+    }
+}
+
 void iso9660_close(IsoFs *fs) {
     if (!fs) return;
     if (fs->paths)
@@ -759,5 +931,6 @@ void iso9660_close(IsoFs *fs) {
     free(fs->paths);
     free(fs->dirs);
     free(fs->entries);
+    free(fs->boot_entries);
     free(fs);
 }
