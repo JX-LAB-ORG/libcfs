@@ -10,7 +10,13 @@
  *
  * Features: arbitrary directory depth, multi-extent files (flag 0x80),
  * both-endian extent/size fields, 7-byte ISO dates, 8.3;1 names, path
- * tables with correct parent ids, whole-sector directory data. */
+ * tables with correct parent ids, whole-sector directory data.
+ *
+ * Rock Ridge: when any IsoMkEntry asks for RR data the whole image gets
+ * SUSP/SP in the root "." record, PX+TF on every record and NM on every
+ * named record.  Entries can request a CE-continued name: the first NM
+ * chunk stays in the record and the rest goes into a dedicated sector
+ * pointed at by a CE entry. */
 
 #define _POSIX_C_SOURCE 200809L
 #include "iso_mk.h"
@@ -20,6 +26,7 @@
 #include <time.h>
 
 #define SECT 2048
+#define RR_DEFAULT_TIME 1700000000u
 
 typedef struct IsoNode {
     char      *name;        /* bare name, no ";1" */
@@ -30,6 +37,13 @@ typedef struct IsoNode {
     uint64_t   seg2_extent, seg2_size;   /* multi-extent second segment */
     const uint8_t *data;
     size_t     data_len;
+    /* Rock Ridge (rr_mode == 0 means "no RR for this node") */
+    uint16_t   rr_mode;
+    uint32_t   rr_uid, rr_gid, rr_mtime;
+    const char *rr_name;    /* NM name (points at caller data or ->name) */
+    const char *rr_link;    /* SL target, NULL for non-symlinks */
+    int        ce_name;     /* split NM through a CE continuation area */
+    uint64_t   ce_extent;   /* sector holding the continuation NM */
     struct IsoNode *parent;
     struct IsoNode **kids; int nkids, kids_cap;
 } IsoNode;
@@ -64,6 +78,23 @@ static int node_add_kid(IsoNode *n, IsoNode *kid) {
 static void free_tree(IsoNode *n) {
     for (int i = 0; i < n->nkids; i++) free_tree(n->kids[i]);
     free(n->kids); free(n->name); free(n);
+}
+
+static IsoNode *find_kid(IsoNode *n, const char *name) {
+    for (int j = 0; j < n->nkids; j++)
+        if (!strcmp(n->kids[j]->name, name)) return n->kids[j];
+    return NULL;
+}
+
+static IsoNode *make_dir_kid(IsoNode *parent, const char *name, int rr_any) {
+    IsoNode *k = node_new(name, 1, parent);
+    if (!k || node_add_kid(parent, k)) { if (k) free_tree(k); return NULL; }
+    if (rr_any) {
+        k->rr_mode = 040755;
+        k->rr_mtime = RR_DEFAULT_TIME;
+        k->rr_name = k->name;
+    }
+    return k;
 }
 
 /* ISO9660 8.3 d-characters: uppercase, 0-9 A-Z _ */
@@ -119,8 +150,117 @@ static void put_iso_date(uint8_t *p, time_t t) {
     p[6] = 0;
 }
 
+/* ── Rock Ridge system-use entries ──────────────────────────── */
+typedef struct { uint8_t b[400]; size_t n; } Sua;
+
+static void sua_add(Sua *s, const char *sig, const uint8_t *body, size_t blen) {
+    if (s->n + 4 + blen > sizeof(s->b)) return;
+    s->b[s->n] = (uint8_t)sig[0];
+    s->b[s->n + 1] = (uint8_t)sig[1];
+    s->b[s->n + 2] = (uint8_t)(4 + blen);
+    s->b[s->n + 3] = 1;
+    memcpy(s->b + s->n + 4, body, blen);
+    s->n += 4 + blen;
+}
+
+static void sua_px(Sua *s, uint16_t mode, uint32_t uid, uint32_t gid,
+                   uint32_t links) {
+    uint8_t b[32];
+    put_both32(b, mode);
+    put_both32(b + 8, links);
+    put_both32(b + 16, uid);
+    put_both32(b + 24, gid);
+    sua_add(s, "PX", b, sizeof(b));
+}
+
+static void sua_tf(Sua *s, uint32_t t) {
+    uint8_t b[8];
+    b[0] = 0x02;                       /* MODIFY only, short form */
+    put_iso_date(b + 1, (time_t)t);
+    sua_add(s, "TF", b, sizeof(b));
+}
+
+static void sua_nm(Sua *s, uint8_t flags, const char *name, size_t n) {
+    uint8_t b[256];
+    if (n > sizeof(b) - 1) n = sizeof(b) - 1;
+    b[0] = flags;
+    memcpy(b + 1, name, n);
+    sua_add(s, "NM", b, n + 1);
+}
+
+static void sua_sl(Sua *s, const char *target) {
+    uint8_t b[300];
+    size_t bl = 0;
+    b[bl++] = 0;                       /* SL header flags: no continue */
+    const char *p = target;
+    if (*p == '/') {
+        b[bl++] = 8; b[bl++] = 0;      /* root component */
+        while (*p == '/') p++;
+    }
+    while (*p) {
+        const char *e = strchr(p, '/');
+        size_t n = e ? (size_t)(e - p) : strlen(p);
+        if (n == 1 && p[0] == '.') {
+            b[bl++] = 2; b[bl++] = 0;
+        } else if (n == 2 && p[0] == '.' && p[1] == '.') {
+            b[bl++] = 4; b[bl++] = 0;
+        } else if (n) {
+            if (n > 250) n = 250;
+            if (bl + 2 + n > sizeof(b)) break;
+            b[bl++] = 0; b[bl++] = (uint8_t)n;
+            memcpy(b + bl, p, n); bl += n;
+        }
+        if (!e) break;
+        p = e + 1;
+    }
+    sua_add(s, "SL", b, bl);
+}
+
+static void sua_ce(Sua *s, uint32_t extent, uint32_t offset, uint32_t len) {
+    uint8_t b[24];
+    put_both32(b, extent);
+    put_both32(b + 8, offset);
+    put_both32(b + 16, len);
+    sua_add(s, "CE", b, sizeof(b));
+}
+
+/* Inline length of a CE-split NM name; the rest lives in the CE area.
+ * Factored out so the record and the continuation area always agree. */
+static size_t ce_cut(const IsoNode *n) {
+    size_t fl = strlen(n->rr_name);
+    size_t cut = fl / 2;
+    if (cut < 1) cut = 1;
+    if (cut > 40) cut = 40;
+    if (cut >= fl) cut = fl ? fl - 1 : 0;
+    return cut;
+}
+
+/* Build one record's system-use area; returns its length. */
+static size_t build_sua(const IsoNode *n, int is_dot, uint8_t *out) {
+    if (!n->rr_mode) return 0;
+    Sua s;
+    memset(&s, 0, sizeof(s));
+    if (is_dot == 1 && !n->parent)
+        sua_add(&s, "SP", (const uint8_t *)"\xBE\xEF\x00", 3);
+    sua_px(&s, n->rr_mode, n->rr_uid, n->rr_gid, n->is_dir ? 2 : 1);
+    sua_tf(&s, n->rr_mtime ? n->rr_mtime : RR_DEFAULT_TIME);
+    if (is_dot == 0 && n->rr_name) {
+        if (n->ce_name) {
+            size_t cut = ce_cut(n);
+            sua_nm(&s, 0x01, n->rr_name, cut);          /* continues in CE */
+            sua_ce(&s, (uint32_t)n->ce_extent, 0,
+                   (uint32_t)(5 + strlen(n->rr_name + cut)));
+        } else {
+            sua_nm(&s, 0x00, n->rr_name, strlen(n->rr_name));
+        }
+    }
+    if (n->rr_link) sua_sl(&s, n->rr_link);
+    memcpy(out, s.b, s.n);
+    return s.n;
+}
+
 /* ── directory record ───────────────────────────────────────── */
-static int build_dr(IsoNode *n, uint8_t *rec, int is_dot) {
+static int build_dr(IsoNode *n, uint8_t *rec, int is_dot, int with_rr) {
     const char *name;
     char ianame[64];
     if (is_dot == 1) name = "\x00";
@@ -132,35 +272,44 @@ static int build_dr(IsoNode *n, uint8_t *rec, int is_dot) {
     /* multi-extent first segment declares its own segment size */
     uint64_t dsize = (n->is_multi && !n->is_dir) ? me_seg1(n->data_len) : n->size;
 
-    memset(rec, 0, 34);
     size_t nl = strlen(name);
-    /* len_dr must be even per ISO9660; the pad byte follows the name */
-    rec[0] = (uint8_t)((33 + nl + 1) & ~1u);
+    size_t base = 33 + nl + ((nl & 1) ? 0 : 1);   /* name + even pad */
+    uint8_t sua[400];
+    size_t sl = with_rr ? build_sua(n, is_dot, sua) : 0;
+    size_t total = base + sl;
+    if (total & 1) total++;                        /* records are even */
+    if (total > 255) { sl = 0; total = base + (base & 1); }
+
+    memset(rec, 0, total);
+    rec[0] = (uint8_t)total;
     rec[1] = 0;
     put_both32(rec + 2, (uint32_t)n->extent);
     put_both32(rec + 10, (uint32_t)dsize);
-    put_iso_date(rec + 18, 1700000000);
+    put_iso_date(rec + 18, RR_DEFAULT_TIME);
     rec[25] = flags;
     rec[26] = 0; rec[27] = 0;
     put_both16(rec + 28, 1);
     rec[32] = (uint8_t)nl;
     memcpy(rec + 33, name, nl);
-    return 33 + (int)nl;
+    if (sl) memcpy(rec + base, sua, sl);
+    return (int)total;
 }
 
 static int build_dr_seg2(IsoNode *n, uint8_t *rec) {
     char ianame[64];
     iso_name(n->name, ianame, sizeof(ianame));
     size_t nl = strlen(ianame);
-    memset(rec, 0, 34);
-    rec[0] = (uint8_t)(33 + nl);
+    size_t total = 33 + nl;
+    if (total & 1) total++;
+    memset(rec, 0, total);
+    rec[0] = (uint8_t)total;
     put_both32(rec + 2, (uint32_t)n->seg2_extent);
     put_both32(rec + 10, (uint32_t)n->seg2_size);
-    put_iso_date(rec + 18, 1700000000);
+    put_iso_date(rec + 18, RR_DEFAULT_TIME);
     rec[25] = 0;
     rec[32] = (uint8_t)nl;
     memcpy(rec + 33, ianame, nl);
-    return 33 + (int)nl;
+    return (int)total;
 }
 
 typedef struct { uint8_t *data; size_t len, cap; } DirBuf;
@@ -183,8 +332,8 @@ static int dir_push(DirBuf *b, const uint8_t *rec, size_t rl) {
 static uint64_t dir_need(IsoNode *n) {
     uint64_t need = 34 + 34;
     for (int i = 0; i < n->nkids; i++) {
-        uint8_t rec[200];
-        need += build_dr(n->kids[i], rec, 0);
+        uint8_t rec[300];
+        need += build_dr(n->kids[i], rec, 0, 1);
         if (!n->kids[i]->is_dir && n->kids[i]->is_multi)
             need += build_dr_seg2(n->kids[i], rec);
     }
@@ -199,7 +348,8 @@ static void size_pass(IsoNode *n) {
 }
 
 /* recursive extent assignment (DFS pre-order): dirs and files each get
- * sectors; multi-extent second segment placed directly after the first */
+ * sectors; multi-extent second segment placed directly after the first;
+ * a CE continuation area gets its own sector right after its file. */
 static uint64_t assign_extents(IsoNode *n, uint64_t cur) {
     for (int i = 0; i < n->nkids; i++) {
         IsoNode *k = n->kids[i];
@@ -219,19 +369,31 @@ static uint64_t assign_extents(IsoNode *n, uint64_t cur) {
             } else {
                 cur += (k->data_len + SECT - 1) / SECT;
             }
+            if (k->ce_name) k->ce_extent = cur++;
         }
     }
     return cur;
 }
 
+/* write the CE continuation area of one node */
+static void emit_ce(const IsoNode *n, uint8_t *img) {
+    if (!n->ce_name || !n->rr_name) return;
+    size_t cut = ce_cut(n);
+    const char *rest = n->rr_name + cut;
+    size_t rl = strlen(rest);
+    uint8_t *c = img + n->ce_extent * SECT;
+    c[0] = 'N'; c[1] = 'M'; c[2] = (uint8_t)(5 + rl); c[3] = 1; c[4] = 0;
+    memcpy(c + 5, rest, rl);
+}
+
 /* recursive record emission: write n's directory then children */
 static int emit_dir(IsoNode *n, uint8_t *img) {
-    uint8_t rec[200];
+    uint8_t rec[300];
     DirBuf b = {0};
-    if (dir_push(&b, rec, (size_t)build_dr(n, rec, 1)) ||
-        dir_push(&b, rec, (size_t)build_dr(n, rec, 2))) { free(b.data); return -1; }
+    if (dir_push(&b, rec, (size_t)build_dr(n, rec, 1, 1)) ||
+        dir_push(&b, rec, (size_t)build_dr(n, rec, 2, 1))) { free(b.data); return -1; }
     for (int i = 0; i < n->nkids; i++) {
-        if (dir_push(&b, rec, (size_t)build_dr(n->kids[i], rec, 0))) { free(b.data); return -1; }
+        if (dir_push(&b, rec, (size_t)build_dr(n->kids[i], rec, 0, 1))) { free(b.data); return -1; }
         if (!n->kids[i]->is_dir && n->kids[i]->is_multi) {
             if (dir_push(&b, rec, (size_t)build_dr_seg2(n->kids[i], rec))) { free(b.data); return -1; }
         }
@@ -244,11 +406,12 @@ static int emit_dir(IsoNode *n, uint8_t *img) {
         if (k->is_dir) {
             if (emit_dir(k, img)) return -1;
         } else {
-            memcpy(img + k->extent * SECT, k->data, k->data_len);
+            if (k->data_len) memcpy(img + k->extent * SECT, k->data, k->data_len);
             if (k->is_multi && k->seg2_size) {
                 size_t s1 = me_seg1(k->data_len);
                 memcpy(img + k->seg2_extent * SECT, k->data + s1, k->seg2_size);
             }
+            emit_ce(k, img);
         }
     }
     return 0;
@@ -284,8 +447,17 @@ static int pt_record(IsoNode *n, uint8_t *rec, int big_endian, int parent_id) {
 
 uint8_t *iso_mk_build(const IsoMkEntry *entries, int n,
                       const char *vol_id, size_t *out_sz) {
+    int rr_any = 0;
+    for (int i = 0; i < n; i++) {
+        const IsoMkEntry *e = &entries[i];
+        if (e->mode || e->uid || e->gid || e->mtime || e->link ||
+            e->rr_name || e->ce_name || e->is_dir)
+            rr_any = 1;
+    }
+
     IsoNode *root = node_new("ROOT", 1, NULL);
     if (!root) return NULL;
+    if (rr_any) { root->rr_mode = 040755; root->rr_mtime = RR_DEFAULT_TIME; }
 
     for (int i = 0; i < n; i++) {
         char path[512]; strncpy(path, entries[i].path, sizeof(path) - 1);
@@ -296,24 +468,49 @@ uint8_t *iso_mk_build(const IsoMkEntry *entries, int n,
             char *next = strtok_r(NULL, "/", &save);
             if (!*tok) { tok = next; continue; }
             if (next == NULL) break;   /* last segment = the file name */
-            int found = 0;
-            for (int j = 0; j < cur->nkids; j++)
-                if (!strcmp(cur->kids[j]->name, tok)) { cur = cur->kids[j]; found = 1; break; }
-            if (!found) {
-                IsoNode *k = node_new(tok, 1, cur);
-                if (!k || node_add_kid(cur, k)) { free_tree(root); return NULL; }
-                cur = k;
+            IsoNode *k = find_kid(cur, tok);
+            if (!k) {
+                k = make_dir_kid(cur, tok, rr_any);
+                if (!k) { free_tree(root); return NULL; }
             }
+            cur = k;
             tok = next;
         }
         /* tok = file name (path is dirs + last segment) */
         if (!tok || !*tok) continue;
+        if (entries[i].is_dir) {
+            /* directory attribute entry: apply mode/uid/gid/mtime to the
+             * implied directory instead of creating a file */
+            IsoNode *d = find_kid(cur, tok);
+            if (!d) {
+                d = make_dir_kid(cur, tok, rr_any);
+                if (!d) { free_tree(root); return NULL; }
+            }
+            if (rr_any) {
+                d->rr_mode = entries[i].mode ? entries[i].mode : 040755;
+                d->rr_uid = entries[i].uid;
+                d->rr_gid = entries[i].gid;
+                d->rr_mtime = entries[i].mtime ? entries[i].mtime
+                                               : RR_DEFAULT_TIME;
+            }
+            continue;
+        }
         IsoNode *f = node_new(tok, 0, cur);
         if (!f || node_add_kid(cur, f)) { free_tree(root); return NULL; }
         f->data = entries[i].data;
         f->data_len = entries[i].len;
         f->size = entries[i].len;
         f->is_multi = entries[i].multiextent && entries[i].len > SECT;
+        if (rr_any) {
+            f->rr_mode = entries[i].mode ? entries[i].mode
+                       : (entries[i].link ? 0120777 : 0100644);
+            f->rr_uid = entries[i].uid;
+            f->rr_gid = entries[i].gid;
+            f->rr_mtime = entries[i].mtime ? entries[i].mtime : RR_DEFAULT_TIME;
+            f->rr_name = entries[i].rr_name ? entries[i].rr_name : f->name;
+            f->rr_link = entries[i].link;
+            f->ce_name = entries[i].ce_name;
+        }
     }
 
     size_pass(root);
@@ -350,6 +547,7 @@ uint8_t *iso_mk_build(const IsoMkEntry *entries, int n,
             IsoNode *x = stk[--sp];
             x->extent += data_start;
             if (!x->is_dir && x->is_multi) x->seg2_extent += data_start;
+            if (x->ce_name) x->ce_extent += data_start;
             for (int i = 0; i < x->nkids; i++) stk[sp++] = x->kids[i];
         }
     }
@@ -370,15 +568,15 @@ uint8_t *iso_mk_build(const IsoMkEntry *entries, int n,
     uint32_t lt = 19, mt = (uint32_t)(19 + pt_sectors);
     put_both32(pvd + 140, lt); put_both32(pvd + 144, lt);
     put_both32(pvd + 148, mt); put_both32(pvd + 152, mt);
-    uint8_t rr[200];
-    build_dr(root, rr, 0);
+    uint8_t rr[300];
+    build_dr(root, rr, 0, 0);      /* PVD root record: no RR system use */
     memcpy(pvd + 156, rr, 34);
     if (vol_id) { memset(pvd + 190, ' ', 128); memcpy(pvd + 190, vol_id, strnlen(vol_id, 128)); }
     memset(pvd + 318, ' ', 128); memset(pvd + 446, ' ', 128);
     memset(pvd + 574, ' ', 128); memset(pvd + 702, ' ', 37);
     memset(pvd + 739, ' ', 37);  memset(pvd + 776, ' ', 37);
-    put_iso_date(pvd + 813, 1700000000);
-    put_iso_date(pvd + 830, 1700000000);
+    put_iso_date(pvd + 813, RR_DEFAULT_TIME);
+    put_iso_date(pvd + 830, RR_DEFAULT_TIME);
     memset(pvd + 847, 0, 17); memset(pvd + 864, 0, 17);
     pvd[881] = 1;
 

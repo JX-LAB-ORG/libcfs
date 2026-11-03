@@ -14,6 +14,12 @@ typedef struct {
     char     path[512];
     uint64_t size;
     uint8_t  is_dir;
+    /* inode metadata (Rock Ridge install verification) */
+    uint16_t mode;         /* full i_mode incl. type bits */
+    uint32_t uid, gid;
+    uint32_t mtime;
+    uint8_t  is_symlink;
+    char     link[512];    /* symlink target; "" otherwise */
 } E2Entry;
 
 /* Walk the filesystem image read-only.  For regular files `data` points

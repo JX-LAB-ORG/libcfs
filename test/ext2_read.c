@@ -83,10 +83,42 @@ static int dir_walk(WalkCtx *w, uint32_t ino, const char *path) {
                     strncpy(e.path, full, sizeof(e.path) - 1);
                     e.size = cin.i_size_lo;
                     e.is_dir = (cin.i_mode & 0xF000) == 0x4000 ? 1 : 0;
+                    e.mode = cin.i_mode;
+                    e.uid = (uint32_t)cin.i_uid_lo |
+                            ((uint32_t)cin.i_uid_high << 16);
+                    e.gid = (uint32_t)cin.i_gid_lo |
+                            ((uint32_t)cin.i_gid_high << 16);
+                    e.mtime = cin.i_mtime;
+                    e.is_symlink = (cin.i_mode & 0xF000) == 0xA000 ? 1 : 0;
 
                     if (e.is_dir) {
                         if (w->cb(&e, NULL, w->ctx)) { w->stop = 1; return 0; }
                         if (dir_walk(w, de->inode, full)) return -1;
+                    } else if (e.is_symlink) {
+                        /* ext4 fast symlink: target is inline in i_block
+                         * (extents flag clear); otherwise it is a normal
+                         * extent-mapped file. */
+                        uint32_t tlen = cin.i_size_lo;
+                        if (tlen > sizeof(e.link) - 1) tlen = sizeof(e.link) - 1;
+                        if (!(cin.i_flags & 0x00080000)) {
+                            size_t n = tlen > 60 ? 60 : tlen;
+                            memcpy(e.link, (const uint8_t *)cin.i_block, n);
+                            e.link[n] = 0;
+                        } else {
+                            uint32_t nblk = (tlen + BS - 1) / BS;
+                            uint32_t done = 0;
+                            for (uint32_t b2 = 0; b2 < nblk && done < tlen; b2++) {
+                                uint32_t phys;
+                                if (extent_blocks(&cin, b2, &phys)) return -1;
+                                if ((uint64_t)(phys + 1) * BS > w->sz) return -1;
+                                uint32_t n = tlen - done < BS ? tlen - done : BS;
+                                memcpy(e.link + done,
+                                       w->img + (uint64_t)phys * BS, n);
+                                done += n;
+                            }
+                            e.link[tlen] = 0;
+                        }
+                        if (w->cb(&e, NULL, w->ctx)) { w->stop = 1; return 0; }
                     } else {
                         /* assemble file content from its extents */
                         uint16_t entries = (uint16_t)(cin.i_block[0] >> 16);

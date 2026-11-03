@@ -368,13 +368,20 @@ static int write_inode(InstCtx *x, uint32_t ino, const Ext4Inode *in) {
 
 /* Fresh inode with one extent {ee_block=0, ee_len, ee_start} */
 /* Write an inode with up to four inline extents (the most that fits in
- * i_block without an extent tree), `nr` of them. */
-static void make_inode_ext(Ext4Inode *in, uint16_t mode, uint32_t size,
+ * i_block without an extent tree), `nr` of them.  uid/gid land in the low
+ * halves of the base inode and the high halves in osd2; i_extra_isize is
+ * set so those high halves are valid. */
+static void make_inode_ext(Ext4Inode *in, uint16_t mode, uint32_t uid,
+                           uint32_t gid, uint32_t size,
                            uint32_t nblk, const uint32_t *rblk,
                            const uint32_t *rlen, int nr, uint16_t links,
                            uint32_t mtime) {
     memset(in, 0, sizeof(*in));
     in->i_mode = mode;
+    in->i_uid_lo = (uint16_t)uid;
+    in->i_uid_high = (uint16_t)(uid >> 16);
+    in->i_gid_lo = (uint16_t)gid;
+    in->i_gid_high = (uint16_t)(gid >> 16);
     in->i_size_lo = size;
     in->i_links_count = links;
     in->i_flags = 0x00080000;              /* EXT4_EXTENTS_FL */
@@ -399,12 +406,24 @@ static void make_inode_ext(Ext4Inode *in, uint16_t mode, uint32_t size,
     }
 }
 
-static void make_inode(Ext4Inode *in, uint16_t mode, uint32_t size,
-                       uint32_t ee_len, uint32_t ee_start, uint16_t links,
-                       uint32_t mtime) {
+static void make_inode(Ext4Inode *in, uint16_t mode, uint32_t uid,
+                       uint32_t gid, uint32_t size, uint32_t ee_len,
+                       uint32_t ee_start, uint16_t links, uint32_t mtime) {
     uint32_t b = ee_start, l = ee_len;
-    make_inode_ext(in, mode, size, ee_len, &b, &l,
+    make_inode_ext(in, mode, uid, gid, size, ee_len, &b, &l,
                    ee_len ? 1 : 0, links, mtime);
+}
+
+/* Final inode mode: the RR mode's permission bits (including setuid bits)
+ * on top of the type implied by the entry; defaults when RR is absent. */
+static uint16_t entry_mode(const IsoEntry *e) {
+    uint16_t type = e->is_dir ? 0040000 : (e->is_symlink ? 0120000 : 0100000);
+    uint16_t perm;
+    if (e->mode)
+        perm = (uint16_t)(e->mode & 07777);
+    else
+        perm = e->is_dir ? 0755 : 0644;
+    return (uint16_t)(type | perm);
 }
 
 /* grow a directory by one block: append extent entry, return new block */
@@ -684,7 +703,7 @@ if (e.is_dir) {
             d2->name[0] = '.'; d2->name[1] = '.';
             if (pw(&x, (uint64_t)blk * BS, dblk, BS)) { rc = -1; break; }
             Ext4Inode in;
-            make_inode(&in, 0x41ED, BS, 1, blk, 2, e.mtime);
+            make_inode(&in, entry_mode(&e), e.uid, e.gid, BS, 1, blk, 2, e.mtime);
             if (write_inode(&x, ino, &in)) { rc = -1; break; }
             if (dir_add(&x, (uint32_t)pino, child, ino, 2)) { fprintf(stderr, "DBG: diradd dir\n"); rc = -1; break; }
             /* dir_add() already raises the parent's link count for a new
@@ -692,6 +711,35 @@ if (e.is_dir) {
              * twice (a directory with five children ended up with twelve
              * links where e2fsck expects seven). */
             if (reg_ent(&x, e.path, ino, 1)) { rc = -1; break; }
+        } else if (e.is_symlink) {
+            /* ext4 fast symlinks keep up to 60 bytes of target inline in
+             * i_block (no extent tree); longer targets get one data block
+             * with a normal single-extent inode. */
+            size_t tlen = strlen(e.symlink);
+            uint32_t ino = alloc_inode(&x);
+            if (!ino) { fprintf(stderr, "DBG: alloc symlink\n"); rc = -1; break; }
+            Ext4Inode in;
+            if (tlen <= 60) {
+                make_inode_ext(&in, entry_mode(&e), e.uid, e.gid,
+                               (uint32_t)tlen, 0, NULL, NULL, 0, 1, e.mtime);
+                in.i_flags = 0;             /* fast symlink: i_block is raw */
+                in.i_blocks_lo = 0;
+                memset(in.i_block, 0, sizeof(in.i_block));
+                if (tlen) memcpy(in.i_block, e.symlink, tlen);
+            } else {
+                uint32_t blk;
+                if (!alloc_blocks(&x, 1, &blk)) { fprintf(stderr, "DBG: alloc symlink blk\n"); rc = -1; break; }
+                if (pw(&x, (uint64_t)blk * BS, e.symlink, tlen)) {
+                    fprintf(stderr, "DBG: pw symlink\n"); rc = -1; break;
+                }
+                make_inode(&in, entry_mode(&e), e.uid, e.gid, (uint32_t)tlen,
+                           1, blk, 1, e.mtime);
+            }
+            if (write_inode(&x, ino, &in)) { fprintf(stderr, "DBG: wino symlink\n"); rc = -1; break; }
+            if (dir_add(&x, (uint32_t)pino, child, ino, EXT4_FT_SYMLINK)) {
+                fprintf(stderr, "DBG: diradd symlink\n"); rc = -1; break;
+            }
+            if (reg_ent(&x, e.path, ino, 0)) { rc = -1; break; }
         } else {
             if (e.offset + e.size > iso_sz) { fprintf(stderr, "install: %s offset=%llu size=%zu past ISO (%zu)\n", e.path, (unsigned long long)e.offset, e.size, iso_sz); rc = -1; break; }
             uint32_t ino = alloc_inode(&x);
@@ -731,8 +779,8 @@ if (e.is_dir) {
                 if (pw(&x, (uint64_t)first * BS, iso_img + e.offset, e.size)) { fprintf(stderr, "DBG: pw small\n"); rc = -1; break; }
             }
             Ext4Inode in;
-            make_inode_ext(&in, 0x81A4, (uint32_t)e.size, nblk, rblk, rlen,
-                           (int)nr, 1, e.mtime);
+            make_inode_ext(&in, entry_mode(&e), e.uid, e.gid, (uint32_t)e.size,
+                           nblk, rblk, rlen, (int)nr, 1, e.mtime);
             if (write_inode(&x, ino, &in)) { fprintf(stderr, "DBG: wino\n"); rc = -1; break; }
             if (dir_add(&x, (uint32_t)pino, child, ino, 1)) { fprintf(stderr, "DBG: diradd file\n"); rc = -1; break; }
             if (reg_ent(&x, e.path, ino, 0)) { fprintf(stderr, "install: entry table full at %s\n", e.path); rc = -1; break; }

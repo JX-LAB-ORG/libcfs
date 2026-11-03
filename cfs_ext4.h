@@ -195,5 +195,6 @@ typedef struct __attribute__((packed)) {
     char     name[];
 } Ext4DirEntry;
 
-#define EXT4_FT_DIR  2
-#define EXT4_FT_REG  1
+#define EXT4_FT_DIR      2
+#define EXT4_FT_REG      1
+#define EXT4_FT_SYMLINK  7

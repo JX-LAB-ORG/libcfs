@@ -1,8 +1,8 @@
 /* cfs_iso9660.h — minimal ISO9660 reader (used by cfs-tool install).
  * Parses the primary volume descriptor, walks directory extents
  * recursively, merges multi-extent files, strips ";N" version suffixes.
- * Rock Ridge (RR/AA) is not parsed — names/modes come from the ISO base
- * fields only. */
+ * Rock Ridge (SUSP) entries NM/PX/TF/SL are parsed when present, including
+ * CE continuation areas; without them the ISO base fields are used. */
 
 #ifndef CFS_ISO9660_H
 #define CFS_ISO9660_H
@@ -11,12 +11,16 @@
 #include <stddef.h>
 
 typedef struct {
-    char     path[512];    /* "/dir/sub/file.txt" */
+    char     path[512];    /* "/dir/sub/file.txt" (Rock Ridge name if any) */
     uint64_t offset;       /* byte offset in the ISO image */
     uint64_t size;
     uint8_t  is_dir;
-    uint32_t mtime;        /* POSIX seconds, UTC (tz offset applied) */
-    uint16_t mode;         /* 0755 dir / 0644 file if no RR */
+    uint8_t  is_symlink;   /* Rock Ridge SL entry (or a symlink PX mode) */
+    uint32_t mtime;        /* POSIX seconds, UTC (RR TF, else ISO date) */
+    uint16_t mode;         /* RR PX mode incl. type bits; else 0755/0644 */
+    uint32_t uid;          /* RR PX; 0 if absent */
+    uint32_t gid;          /* RR PX; 0 if absent */
+    char     symlink[512]; /* link target when is_symlink, else "" */
 } IsoEntry;
 
 typedef struct IsoFs IsoFs;

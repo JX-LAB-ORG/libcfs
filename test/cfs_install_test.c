@@ -50,6 +50,48 @@ static int verify_cb(const E2Entry *e, const uint8_t *data, void *ctx) {
     return 0;
 }
 
+/* Rock Ridge expectation: path + inode metadata installed from NM/PX/TF/SL. */
+typedef struct {
+    const char *path;
+    uint8_t is_dir, is_symlink;
+    uint16_t perm;        /* low 12 bits of the mode */
+    uint32_t uid, gid, mtime;
+    const char *link;     /* symlink target, NULL for non-symlinks */
+    int found;
+} RrExpect;
+
+typedef struct { RrExpect *exp; int n; } RrCtx;
+
+static int rr_verify_cb(const E2Entry *e, const uint8_t *data, void *ctx) {
+    (void)data;
+    RrCtx *x = ctx;
+    for (int i = 0; i < x->n; i++) {
+        RrExpect *r = &x->exp[i];
+        if (strcmp(e->path, r->path)) continue;
+        r->found++;
+        uint16_t type = r->is_dir ? 040000 : r->is_symlink ? 0120000 : 0100000;
+        CHECK((e->mode & 0170000) == type, "%s mode type %o != %o",
+              e->path, e->mode & 0170000, type);
+        CHECK((e->mode & 07777) == r->perm, "%s perm %04o != %04o",
+              e->path, e->mode & 07777, r->perm);
+        CHECK(e->uid == r->uid, "%s uid %u != %u", e->path, e->uid, r->uid);
+        CHECK(e->gid == r->gid, "%s gid %u != %u", e->path, e->gid, r->gid);
+        CHECK(e->mtime == r->mtime, "%s mtime %u != %u",
+              e->path, e->mtime, r->mtime);
+        if (r->is_symlink) {
+            CHECK(e->is_symlink, "%s not marked as a symlink", e->path);
+            CHECK(!strcmp(e->link, r->link), "%s link \"%s\" != \"%s\"",
+                  e->path, e->link, r->link);
+        } else {
+            CHECK(!e->is_symlink, "%s unexpectedly a symlink", e->path);
+        }
+        return 0;
+    }
+    printf("FAIL: unexpected entry %s\n", e->path);
+    failures++;
+    return 0;
+}
+
 /* read partition region into memory */
 static uint8_t *read_part(CFS *c, uint64_t off, uint64_t len) {
     uint8_t *buf = malloc(len ? len : 1);
@@ -249,6 +291,70 @@ int main(void) {
             }
             cfs_close(c);
             unlink("/tmp/inst_e.cfs");
+        }
+    }
+
+    /* case F: Rock Ridge metadata.
+     *
+     * The ISO carries lowercase NM names, PX modes/uids/gids, a TF mtime
+     * and SL symlinks.  One name is split through a CE continuation area
+     * (the inline NM has CONTINUE set and the rest lives in the CE sector),
+     * and one symlink target is longer than the 60-byte fast-symlink limit,
+     * so both the inline and block symlink forms are exercised. */
+    {
+        unlink("/tmp/inst_f.cfs");
+        CFS *c = cfs_create("/tmp/inst_f.cfs");
+        CHECK(c != NULL, "open F");
+        if (c) {
+            const char *cename =
+                "a-very-long-rock-ridge-name-that-needs-a-continuation-area.bin";
+            const char *longlink =
+                "usr/lib/some/deep/path/that/is/longer/than/sixty/bytes/target-name.bin";
+            uint8_t *mod = mk_content(4096, 42);
+            uint8_t *rc = mk_content(300, 43);
+            uint8_t *lng = mk_content(64, 44);
+            IsoMkEntry files[] = {
+                /* path, data, len, multi, mode, uid, gid, mtime, link,
+                 * rr_name, ce_name, is_dir */
+                {"etc", NULL, 0, 0, 0040700, 0, 0, 1600000500u, NULL, NULL, 0, 1},
+                {"modloop-lts", mod, 4096, 0, 0100750, 1000, 1000, 1600000000u, NULL, NULL, 0},
+                {"etc/rc.local", rc, 300, 0, 0100750, 0, 0, 1600000100u, NULL, "rc.local", 0},
+                {"longce.bin", lng, 64, 0, 0100640, 1000, 100, 1600000200u, NULL, cename, 1},
+                {"shortlink", NULL, 0, 0, 0120777, 0, 0, 1600000300u, "modloop-lts", "modloop-link", 0},
+                {"longlink", NULL, 0, 0, 0120777, 0, 0, 1600000400u, longlink, "deep-link", 0},
+            };
+            size_t isz = 0;
+            uint8_t *iso = iso_mk_build(files, 6, "FW", &isz);
+            CHECK(iso != NULL, "F: iso_mk_build");
+            if (iso) {
+                CHECK(cfs_mkfs_ext4_install(c, 0, 32u * 1024 * 1024, iso, isz) == 0,
+                      "F: install");
+                uint8_t *img = read_part(c, 0, 32u * 1024 * 1024);
+                CHECK(img != NULL, "F: read partition");
+                if (img) {
+                    char cepath[600];
+                    snprintf(cepath, sizeof(cepath), "/%s", cename);
+                    RrExpect exp[] = {
+                        {"/etc", 1, 0, 0700, 0, 0, 1600000500u, NULL, 0},
+                        {"/modloop-lts", 0, 0, 0750, 1000, 1000, 1600000000u, NULL, 0},
+                        {"/etc/rc.local", 0, 0, 0750, 0, 0, 1600000100u, NULL, 0},
+                        {cepath, 0, 0, 0640, 1000, 100, 1600000200u, NULL, 0},
+                        {"/modloop-link", 0, 1, 0777, 0, 0, 1600000300u, "modloop-lts", 0},
+                        {"/deep-link", 0, 1, 0777, 0, 0, 1600000400u, longlink, 0},
+                    };
+                    RrCtx x = {exp, 6};
+                    int wrc = ext2_walk(img, 32u * 1024 * 1024, rr_verify_cb, &x);
+                    CHECK(wrc == 0, "F: ext2_walk rc=%d", wrc);
+                    for (int i = 0; i < 6; i++)
+                        CHECK(exp[i].found == 1, "F: %s found %d times",
+                              exp[i].path, exp[i].found);
+                    free(img);
+                }
+                free(iso);
+            }
+            cfs_close(c);
+            free(mod); free(rc); free(lng);
+            unlink("/tmp/inst_f.cfs");
         }
     }
 
