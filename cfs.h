@@ -117,6 +117,32 @@ uint64_t cfs_physical_limit(CFS *cfs);
 uint64_t cfs_physical_used(CFS *cfs);   /* bytes the container file occupies */
 
 /* ─── Block Device Layer ───────────────────────────────────── */
+/* Opt-in I/O trace.  Set CFS_BLOCK_TRACE to a file path before the process
+ * issues its first block call; every cfs_block_read() and device write then
+ * appends one line to that file (append-only, one write(2) per line):
+ *
+ *   CFSBLK ts=SEC.NSEC op=read off=OFF len=LEN ret=RET errno=E path=P
+ *          slice=S decode=D zero=Z dedup=U
+ *   CFSBLK ts=SEC.NSEC op=write off=OFF len=LEN ret=RET errno=E
+ *   CFSBLK ts=SEC.NSEC op=truncated entries=N max=N
+ *
+ * P names the mechanism that served the read: slice (verbatim bytes, checked
+ * against the slice table where the block has one), decode (whole-block
+ * CPEnc decode), zeros (sparse bytes that were never written), dedup
+ * (reference table), mixed, or none (the call failed before serving a byte).
+ * The *_= fields are the byte counts.  CFS_BLOCK_TRACE_MAX caps the number of
+ * entries (default 10000); the entry after the cap is op=truncated and the
+ * file is closed.
+ *
+ * The trace is diagnostic only: when the variable is unset the block path
+ * pays one cached check, and an unopenable file, a failed write or a full
+ * trace never changes a result or errno.  test/cfs_block_trace_sum.sh
+ * summarises a log (first 20 reads, distinct offset ranges, failures, total).
+ *
+ * The block-hook shim needs no extra switch: its read()/pread()/mmap() and
+ * write() paths call these functions, so setting the variable in the process
+ * that preloads cfs_block_hook.so is enough.  Like the rest of the block
+ * layer, the trace assumes one thread per handle. */
 ssize_t cfs_block_read(CFS *cfs, void *buf, size_t size, off_t offset);
 /* All-or-nothing: 0 on success, non-zero if any part was refused. */
 int     cfs_block_write(CFS *cfs, const void *buf, size_t size, off_t offset);

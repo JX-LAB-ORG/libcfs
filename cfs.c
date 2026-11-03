@@ -21,6 +21,138 @@ static void wr32(uint8_t *p, uint32_t v) { p[0]=v&0xFF;p[1]=(v>>8)&0xFF;p[2]=(v>
 static void wr64(uint8_t *p, uint64_t v) { wr32(p,(uint32_t)(v&0xFFFFFFFFULL)); wr32(p+4,(uint32_t)(v>>32)); }
 static InodeEntry *lu(CFS *c,const char *path){for(uint32_t i=0;i<c->inode_count;i++)if(c->inodes[i].path&&!strcmp(c->inodes[i].path,path))return &c->inodes[i];return NULL;}
 
+/* ── Opt-in block I/O trace (CFS_BLOCK_TRACE) ─────────────────────
+ * A guest that cannot mount root is a question about the reads it issued:
+ * which offsets it touched, what they returned, and whether the bytes came
+ * from a verbatim slice or a whole-block decode.  Off by default; when off
+ * every traced call pays one cached load and branch.  When on, each public
+ * block call appends one line to CFS_BLOCK_TRACE.
+ *
+ *   CFS_BLOCK_TRACE=<path>     append trace lines to <path>
+ *   CFS_BLOCK_TRACE_MAX=<n>    cap the entries (default 10000); the line
+ *                              after the cap is "op=truncated" and closes
+ *                              the file
+ *
+ * Line grammar (one write(2) per line, CLOCK_MONOTONIC):
+ *   CFSBLK ts=SEC.NSEC op=read off=OFF len=LEN ret=RET errno=E path=P
+ *          slice=S decode=D zero=Z dedup=U
+ *   CFSBLK ts=SEC.NSEC op=write off=OFF len=LEN ret=RET errno=E
+ *   CFSBLK ts=SEC.NSEC op=truncated entries=N max=N
+ *
+ * path is the mechanism that served the read: slice (verbatim bytes,
+ * checked against the slice table where the block has one), decode (whole
+ * block CPEnc decode), zeros (sparse bytes never written), dedup (reference
+ * table), mixed (more than one of those in the call) or none (the call
+ * failed before serving a byte).  slice/decode/zero/dedup are the byte
+ * counts the mechanism returned.  errno is the value at return and is only
+ * meaningful when ret<0 (some failing paths do not set it).
+ *
+ * Diagnostic only: an unset/invalid environment, an unopenable file or a
+ * failed write are all swallowed, and errno is restored, so a traced run
+ * and an untraced one return exactly the same results. */
+#define CFS_TR_DEFAULT_MAX 10000UL
+static int       g_tr_state;            /* 0 = unread, 1 = off, 2 = on */
+static int       g_tr_fd = -1;
+static unsigned long g_tr_count, g_tr_max;
+/* Bytes the current traced cfs_block_read got from each mechanism.  Only
+ * cfs_read() calls on g_tr_handle touch these, so an unrelated file read in
+ * the same process cannot pollute the line. */
+static uint64_t  g_tr_slice, g_tr_decode, g_tr_zero, g_tr_dedup;
+static CFS      *g_tr_handle;
+
+static void cfs_tr_init(void) {
+    const char *path = getenv("CFS_BLOCK_TRACE");
+    g_tr_state = 1;                      /* off unless proven otherwise */
+    if (!path || !*path) return;
+    g_tr_max = CFS_TR_DEFAULT_MAX;
+    const char *mx = getenv("CFS_BLOCK_TRACE_MAX");
+    if (mx && *mx) {
+        char *end = NULL;
+        unsigned long v = strtoul(mx, &end, 10);
+        if (end && *end == '\0' && v > 0) g_tr_max = v;
+    }
+    int fd = open(path, O_WRONLY | O_CREAT | O_APPEND | O_CLOEXEC, 0666);
+    if (fd < 0) return;                  /* unopenable: stay silent */
+    g_tr_fd = fd;
+    g_tr_count = 0;
+    g_tr_state = 2;
+}
+
+/* Append one prepared line, or the truncation notice.  Never lets a trace
+ * failure reach the caller: errno is saved on entry and restored on exit. */
+static void cfs_tr_put(const char *line, int n) {
+    int saved = errno;
+    if (g_tr_state == 0) cfs_tr_init();
+    if (g_tr_state != 2) { errno = saved; return; }
+    if (g_tr_count >= g_tr_max) {
+        struct timespec ts;
+        clock_gettime(CLOCK_MONOTONIC, &ts);
+        char t[128];
+        int tn = snprintf(t, sizeof t,
+                          "CFSBLK ts=%lld.%09ld op=truncated entries=%lu max=%lu\n",
+                          (long long)ts.tv_sec, ts.tv_nsec, g_tr_count, g_tr_max);
+        if (tn >= (int)sizeof t) tn = (int)sizeof t - 1;
+        if (tn > 0) { ssize_t w = write(g_tr_fd, t, (size_t)tn); (void)w; }
+        close(g_tr_fd);
+        g_tr_fd = -1;
+        g_tr_state = 1;                  /* stop paying for the trace */
+        errno = saved;
+        return;
+    }
+    if (n > 0) { ssize_t w = write(g_tr_fd, line, (size_t)n); (void)w; }
+    g_tr_count++;
+    errno = saved;
+}
+
+static void cfs_tr_emit_read(off_t off, size_t len, long long ret,
+                             const char *path) {
+    int saved = errno;
+    int err = ret < 0 ? saved : 0;
+    struct timespec ts;
+    char line[320];
+    clock_gettime(CLOCK_MONOTONIC, &ts);
+    int n = snprintf(line, sizeof line,
+        "CFSBLK ts=%lld.%09ld op=read off=%lld len=%zu ret=%lld errno=%d "
+        "path=%s slice=%llu decode=%llu zero=%llu dedup=%llu\n",
+        (long long)ts.tv_sec, ts.tv_nsec, (long long)off, len, ret, err, path,
+        (unsigned long long)g_tr_slice, (unsigned long long)g_tr_decode,
+        (unsigned long long)g_tr_zero, (unsigned long long)g_tr_dedup);
+    if (n >= (int)sizeof line) n = (int)sizeof line - 1;
+    cfs_tr_put(line, n);
+    errno = saved;
+}
+
+static void cfs_tr_emit_write(off_t off, size_t len, long long ret) {
+    int saved = errno;
+    int err = ret < 0 ? saved : 0;
+    struct timespec ts;
+    char line[200];
+    clock_gettime(CLOCK_MONOTONIC, &ts);
+    int n = snprintf(line, sizeof line,
+        "CFSBLK ts=%lld.%09ld op=write off=%lld len=%zu ret=%lld errno=%d\n",
+        (long long)ts.tv_sec, ts.tv_nsec, (long long)off, len, ret, err);
+    if (n >= (int)sizeof line) n = (int)sizeof line - 1;
+    cfs_tr_put(line, n);
+    errno = saved;
+}
+
+/* Which mechanism served a read, from the byte counts the traced cfs_read
+ * accumulated.  dedup wins: its reconstruction reads @store through
+ * cfs_read as well, so the slice/decode counts also advance. */
+static const char *cfs_tr_path(long long ret) {
+    if (ret < 0) return "none";
+    if (g_tr_dedup) return "dedup";
+    int kinds = (g_tr_slice != 0) + (g_tr_decode != 0) + (g_tr_zero != 0);
+    if (kinds == 0) return "empty";
+    if (kinds > 1) return "mixed";
+    return g_tr_slice ? "slice" : g_tr_decode ? "decode" : "zeros";
+}
+
+/* Count bytes only while cfs_read() is serving the block handle a traced
+ * cfs_block_read is inside of.  Callers resolve `tr` once per call, so the
+ * disabled path pays one cached check, not one per block. */
+#define CFS_TR_ADD(field, n) do { if (tr) (field) += (uint64_t)(n); } while (0)
+
 /* dynamic block table helpers */
 static void inode_clear_blocks(InodeEntry *e) {
     free(e->raw.blocks);
@@ -971,7 +1103,12 @@ ssize_t cfs_read(CFS *c,const char *path,void *buf,size_t size,off_t offset){
     if(size==0)return 0;
     InodeEntry *e=lu(c,path);
     if(!e)return -1;
-    if(e->raw.mode==CFS_MODE_DEDUP)return dedup_read(c,e,buf,size,offset);
+    int tr = __builtin_expect(g_tr_state == 2, 0) && c == g_tr_handle;
+    if(e->raw.mode==CFS_MODE_DEDUP){
+        ssize_t _dr=dedup_read(c,e,buf,size,offset);
+        if(_dr>0) CFS_TR_ADD(g_tr_dedup,_dr);
+        return _dr;
+    }
     if(e->raw.mode!=CFS_MODE_FILE&&e->raw.mode!=CFS_MODE_SYMLINK)return -1;
     if(e->raw.block_count==0||e->raw.orig_size==0)return 0;
     if(offset<0||(uint64_t)offset>=e->raw.orig_size)return 0;
@@ -988,6 +1125,7 @@ ssize_t cfs_read(CFS *c,const char *path,void *buf,size_t size,off_t offset){
         if((uint64_t)offset < blk_off){
             size_t nl=(size_t)(blk_off-(uint64_t)offset);if(nl>rem)nl=rem;
             memset((uint8_t*)buf+total,0,nl);total+=nl;rem-=nl;
+            CFS_TR_ADD(g_tr_zero,nl);
             if(rem==0)break;
             offset=(off_t)blk_off;
         }
@@ -1027,6 +1165,7 @@ ssize_t cfs_read(CFS *c,const char *path,void *buf,size_t size,off_t offset){
                                  (off_t)(bl->offset + SLICE_HDR + ob)) != (ssize_t)nl) {
                     return (ssize_t)total > 0 ? (ssize_t)total : -1;
                 }
+                CFS_TR_ADD(g_tr_slice,nl);
                 total += nl; rem -= nl;
                 offset = (off_t)blk_end; cur_off = blk_end;
                 continue;
@@ -1050,11 +1189,12 @@ ssize_t cfs_read(CFS *c,const char *path,void *buf,size_t size,off_t offset){
             }
             free(comp);
         }
+        CFS_TR_ADD(g_tr_decode,nl);
         total+=nl;rem-=nl;
         offset=(off_t)blk_end; cur_off=blk_end;
     }
     /* Trailing hole after last block? Zero-fill. */
-    if(rem>0){memset((uint8_t*)buf+total,0,rem);total+=rem;}
+    if(rem>0){memset((uint8_t*)buf+total,0,rem);total+=rem;CFS_TR_ADD(g_tr_zero,rem);}
     return (ssize_t)total;
 }
 
@@ -1962,7 +2102,7 @@ static int block_ensure(CFS *c, uint64_t minsz) {
     return cfs_write(c, BLOCK_PATH, NULL, 0);
 }
 
-ssize_t cfs_block_read(CFS *c, void *buf, size_t size, off_t offset) {
+static ssize_t cfs_block_read_impl(CFS *c, void *buf, size_t size, off_t offset) {
     if(!c||!buf||size==0) return -1;
     /* Create the entry if it is missing, but never grow the device: a read
      * must not mutate the container.  The zero-fill below already covers
@@ -1983,8 +2123,29 @@ ssize_t cfs_block_read(CFS *c, void *buf, size_t size, off_t offset) {
         total += (size_t)nr;
     }
     /* Zero-fill trailing sparse */
-    if(total < size) memset((uint8_t*)buf+total, 0, size-total), total=size;
+    if(total < size) {
+        if (__builtin_expect(g_tr_state == 2, 0) && c == g_tr_handle)
+            g_tr_zero += (uint64_t)(size-total);
+        memset((uint8_t*)buf+total, 0, size-total), total=size;
+    }
     return (ssize_t)total;
+}
+
+/* Trace wrapper: one cached load when the trace is off, one line when it is
+ * on.  The body is untouched apart from the byte counters, so results and
+ * errno are exactly those of the untraced call. */
+ssize_t cfs_block_read(CFS *c, void *buf, size_t size, off_t offset) {
+    if (__builtin_expect(g_tr_state == 1, 1))
+        return cfs_block_read_impl(c, buf, size, offset);
+    if (g_tr_state == 0) { int saved = errno; cfs_tr_init(); errno = saved; }
+    if (g_tr_state != 2)
+        return cfs_block_read_impl(c, buf, size, offset);
+    g_tr_slice = g_tr_decode = g_tr_zero = g_tr_dedup = 0;
+    g_tr_handle = c;
+    ssize_t ret = cfs_block_read_impl(c, buf, size, offset);
+    cfs_tr_emit_read(offset, size, (long long)ret, cfs_tr_path(ret));
+    g_tr_handle = NULL;
+    return ret;
 }
 
 #define BLOCK_CHUNK (8u << 20)   /* 8MB compression unit: bounds RMW cost */
@@ -2240,7 +2401,7 @@ static int block_write_fallback(CFS *c, const uint8_t *buf, size_t size,
  * what keeps the two from recursing through each other. */
 static int cfs_block_write_impl(CFS *c, const void *buf, size_t size, off_t offset);
 
-ssize_t cfs_block_write_some(CFS *c, const void *buf, size_t size, off_t offset) {
+static ssize_t cfs_block_write_some_impl(CFS *c, const void *buf, size_t size, off_t offset) {
     if (!c || !buf || size == 0 || offset < 0) return -1;
     size_t done = 0;
     while (done < size) {
@@ -2255,6 +2416,20 @@ ssize_t cfs_block_write_some(CFS *c, const void *buf, size_t size, off_t offset)
     return (ssize_t)done;
 }
 
+/* Trace wrapper for writes.  cfs_block_write() reaches the device through
+ * this same function, so one guest write produces one line (plus any
+ * internal split an append makes, which is a real device write of its own). */
+ssize_t cfs_block_write_some(CFS *c, const void *buf, size_t size, off_t offset) {
+    if (__builtin_expect(g_tr_state == 1, 1))
+        return cfs_block_write_some_impl(c, buf, size, offset);
+    if (g_tr_state == 0) { int saved = errno; cfs_tr_init(); errno = saved; }
+    if (g_tr_state != 2)
+        return cfs_block_write_some_impl(c, buf, size, offset);
+    ssize_t ret = cfs_block_write_some_impl(c, buf, size, offset);
+    cfs_tr_emit_write(offset, size, (long long)ret);
+    return ret;
+}
+
 int cfs_block_write(CFS *c, const void *buf, size_t size, off_t offset) {
     if (!c || !buf || size == 0 || offset < 0) return -1;
     /* All-or-nothing, as cfs.h promises: a request whose end lies past the
@@ -2266,6 +2441,10 @@ int cfs_block_write(CFS *c, const void *buf, size_t size, off_t offset) {
         uint64_t w1 = (uint64_t)offset + (uint64_t)size;
         if (w1 < (uint64_t)offset || w1 > cfs_block_size(c)) {
             errno = ENOSPC;
+            /* This refusal never reaches cfs_block_write_some(), so the
+             * trace wrapper there cannot see it. */
+            if (__builtin_expect(g_tr_state != 1, 0))
+                cfs_tr_emit_write(offset, size, CFS_ENOSPC);
             return CFS_ENOSPC;      /* the code cfs.h documents for this case */
         }
     }
