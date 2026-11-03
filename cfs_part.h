@@ -2,6 +2,10 @@
 #define CFS_PART_H
 #include <stdint.h>
 
+/* cfs_part.h is included both after cfs.h and on its own (the tests), so it
+ * needs the handle type without pulling in the whole container API. */
+typedef struct CFS CFS;
+
 /* ── MBR ──────────────────────────────────────────────────────── */
 #define MBR_SECTOR_SIZE    512
 #define MBR_PART_OFF       446
@@ -84,5 +88,21 @@ static const uint8_t GPT_GUID_MS[16] =
     { 0xA2,0xA0,0xD0,0xEB, 0xE5,0xB9, 0x33,0x44, 0x87,0xC0, 0x68,0xB6,0xB7,0x26,0x99,0xC7 }; /* MS basic data */
 static const uint8_t GPT_GUID_SWAP[16] =
     { 0x6D,0xFD,0x57,0x06, 0xAB,0xA4, 0xC4,0x43, 0x84,0xE5, 0x09,0x33,0xC8,0x4B,0x4F,0x4F }; /* linux swap */
+
+/* ── GPT attributes ───────────────────────────────────────────── */
+/* UEFI 2.x §5.3.3 defines attribute bits 0-2 and leaves 48-63 type-specific;
+ * the "Discoverable Partitions Specification" assigns the Linux ones.
+ * Bit 60 = read-only: the partition is mounted read-only / must not be
+ * written.  It lives in the entry's 64-bit Attributes field, not in the
+ * partition type, which is why the legacy CfsPartition view does not carry
+ * it and why it is read/changed through the API below. */
+#define GPT_ATTR_READ_ONLY   (1ULL << 60)
+#define GPT_ENTRY_ATTRS_OFF  48      /* byte offset inside a 128-byte entry */
+
+int cfs_part_attr_get(CFS *cfs, int idx, uint64_t *attrs);
+/* Set the bits in `set`, clear the bits in `clear`; returns 0 on success.
+ * Bit 2 (legacy bootable) is owned by the boot flag and is left untouched;
+ * use cfs_part_type() to change it. */
+int cfs_part_attr_set(CFS *cfs, int idx, uint64_t set, uint64_t clear);
 
 #endif /* CFS_PART_H */

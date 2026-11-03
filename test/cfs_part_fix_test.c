@@ -9,6 +9,7 @@
  *   f6 parttype by name works on GPT
  *   f7 mkfs/install -p N honours N and caps GPT at the last usable LBA
  *   f8 EOF/zero-length part reads, 1MiB alignment warning, add overflow
+ *   f9 install requires a layout; --bare/--live/--live --persistent
  *
  * The block-hook test re-executes this binary with LD_PRELOAD set: the child
  * only opens /dev/vda1 and prints the syscall results, the parent checks that
@@ -482,6 +483,136 @@ static void test_mkfs_install_pn(void) {
     }
 }
 
+/* ── f9: install requires a layout ─────────────────────────────── */
+static int file_exists(const char *p) { return access(p, F_OK) == 0; }
+
+static size_t write_test_iso(const char *dst) {
+    static uint8_t data[4096];
+    for (size_t i = 0; i < sizeof(data); i++) data[i] = (uint8_t)(i * 13 + 7);
+    IsoMkEntry ent[] = { { "FW.BIN", data, sizeof(data), 0 } };
+    size_t isz = 0;
+    uint8_t *iso = iso_mk_build(ent, 1, "CFSTEST", &isz);
+    if (!iso) return 0;
+    FILE *f = fopen(dst, "wb");
+    if (f) { fwrite(iso, 1, isz, f); fclose(f); }
+    else isz = 0;
+    free(iso);
+    return isz;
+}
+
+static int ext4_magic_at(CFS *c, const CfsPartition *p) {
+    uint8_t sb[2];
+    return cfs_block_read(c, sb, 2, (off_t)(p->start + 1024 + 56)) == 2 &&
+           sb[0] == 0x53 && sb[1] == 0xEF;
+}
+
+static void test_install_layouts(void) {
+    printf("[f9] install requires a layout; --bare, --live, --live --persistent\n");
+    static char out[600], isopath[600];
+    snprintf(out, sizeof(out), "%s.inst", path);
+    snprintf(isopath, sizeof(isopath), "%s.inst.iso", path);
+    size_t isz = write_test_iso(isopath);
+    CHECK(isz > 0, "build test ISO (%zu B)", isz);
+    if (!isz) return;
+
+    /* 1. no layout: the old silent "format the bare device" must be an error,
+     *    and it must fail before creating the output. */
+    unlink(out);
+    char *none[] = { tool, "install", isopath, "64M", out, NULL };
+    CHECK(run_tool(none) != 0, "install without a layout fails");
+    CHECK(!file_exists(out), "no image was written when the layout was missing");
+
+    /* 2. --bare keeps the old whole-device behaviour for tests. */
+    char *bare[] = { tool, "install", isopath, "64M", out, "--bare", NULL };
+    CHECK(run_tool(bare) == 0, "install --bare succeeds");
+    CFS *c = cfs_open(out, CFS_RDONLY);
+    CHECK(c != NULL, "open --bare image");
+    if (c) {
+        CHECK(cfs_part_count(c) == 0, "--bare has no partition table");
+        CfsPartition whole = { .start = 0 };
+        CHECK(ext4_magic_at(c, &whole), "--bare has ext4 at offset 0");
+        cfs_close(c);
+    }
+    unlink(out);
+
+    /* 3. --live: GPT, one system partition, read-only attribute bit 60. */
+    char *live[] = { tool, "install", isopath, "64M", out, "--live", NULL };
+    CHECK(run_tool(live) == 0, "install --live succeeds");
+    c = cfs_open(out, CFS_RDONLY);
+    CHECK(c != NULL, "open --live image");
+    if (c) {
+        CfsPartition p;
+        uint64_t attrs = 0;
+        uint64_t sectors = cfs_block_size(c) / 512;
+        CHECK(cfs_part_count(c) == 1, "--live creates one partition (got %d)", cfs_part_count(c));
+        CHECK(cfs_part_get(c, 1, &p) == 0 && p.is_gpt, "partition 1 is GPT");
+        CHECK(p.start == (1ULL << 20), "system partition starts at 1MiB");
+        CHECK(p.start + p.size <= (sectors - GPT_LAST_USABLE_RESERVE + 1) * 512,
+              "system partition ends before the backup GPT");
+        CHECK(ext4_magic_at(c, &p), "system partition holds ext4");
+        CHECK(cfs_part_attr_get(c, 1, &attrs) == 0 && (attrs & GPT_ATTR_READ_ONLY),
+              "system partition has the read-only bit (attrs=0x%llx)",
+              (unsigned long long)attrs);
+        CHECK(gpt_backup_valid(c), "backup GPT is valid");
+        cfs_close(c);
+    }
+
+    /* 4. a table rebuild (parttype) must not drop the attribute. */
+    c = cfs_open(out, CFS_RDWR);
+    CHECK(c != NULL && cfs_part_type(c, 1, MBR_TYPE_LINUX, NULL, 0) == 0,
+          "retag partition 1 (forces a table rebuild)");
+    if (c) cfs_close(c);
+    c = cfs_open(out, CFS_RDONLY);
+    if (c) {
+        uint64_t attrs = 0;
+        CHECK(cfs_part_attr_get(c, 1, &attrs) == 0 && (attrs & GPT_ATTR_READ_ONLY),
+              "read-only bit survives a table rebuild");
+        CHECK(gpt_backup_valid(c), "backup GPT still valid after the rebuild");
+        cfs_close(c);
+    } else CHECK(0, "reopen after parttype");
+    unlink(out);
+
+    /* 5. --persistent must be refused when it leaves no room. */
+    char *toobig[] = { tool, "install", isopath, "64M", out, "--live",
+                       "--persistent", "64M", NULL };
+    CHECK(run_tool(toobig) != 0, "--persistent 64M on a 64M disk is refused");
+    CHECK(!file_exists(out), "no image was written for the refused layout");
+
+    /* 6. --live --persistent 16M: second partition, exact requested size. */
+    char *livep[] = { tool, "install", isopath, "64M", out, "--live",
+                      "--persistent", "16M", NULL };
+    CHECK(run_tool(livep) == 0, "install --live --persistent 16M succeeds");
+    c = cfs_open(out, CFS_RDONLY);
+    CHECK(c != NULL, "open --live --persistent image");
+    if (c) {
+        CfsPartition p1, p2;
+        uint64_t a1 = 0, a2 = 0;
+        uint64_t sectors = cfs_block_size(c) / 512;
+        CHECK(cfs_part_count(c) == 2, "two partitions exist (got %d)", cfs_part_count(c));
+        int got = cfs_part_get(c, 1, &p1) == 0 && cfs_part_get(c, 2, &p2) == 0;
+        CHECK(got, "partitions 1 and 2 exist");
+        if (got) {
+            CHECK(p1.is_gpt && p2.is_gpt, "both partitions are GPT");
+            CHECK(p2.size == (16ULL << 20), "persistent is exactly the requested 16M (got %llu)",
+                  (unsigned long long)p2.size);
+            CHECK(p2.start % (1ULL << 20) == 0, "persistent start is 1MiB-aligned");
+            CHECK(p1.start + p1.size <= p2.start, "partitions do not overlap");
+            CHECK(p2.start + p2.size <= (sectors - GPT_LAST_USABLE_RESERVE + 1) * 512,
+                  "persistent ends before the backup GPT");
+            CHECK(ext4_magic_at(c, &p1), "system partition holds ext4");
+            CHECK(ext4_magic_at(c, &p2), "persistent partition holds ext4");
+            CHECK(cfs_part_attr_get(c, 1, &a1) == 0 && (a1 & GPT_ATTR_READ_ONLY),
+                  "system partition is read-only");
+            CHECK(cfs_part_attr_get(c, 2, &a2) == 0 && !(a2 & GPT_ATTR_READ_ONLY),
+                  "persistent partition is not read-only");
+            CHECK(gpt_backup_valid(c), "backup GPT is valid");
+        }
+        cfs_close(c);
+    }
+    unlink(out);
+    unlink(isopath);
+}
+
 /* ── f8: smaller partition-layer defects ───────────────────────── */
 static int alignment_warning(CFS *c, uint64_t start, uint64_t size) {
     fflush(stderr);
@@ -560,6 +691,7 @@ int main(int argc, char **argv) {
     if (want("f6")) test_parttype_gpt_name();
     if (want("f7")) test_mkfs_install_pn();
     if (want("f8")) test_smaller();
+    if (want("f9")) test_install_layouts();
 
     printf("\n=== %d failures ===\n", failed);
     return failed ? 1 : 0;

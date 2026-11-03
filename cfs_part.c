@@ -218,7 +218,7 @@ static int gpt_parse(const uint8_t *table, size_t table_len,
 
 static void gpt_build(uint8_t *lba0, uint8_t *hdr, uint8_t *entries,
                       const CfsPartition *parts, int n,
-                      uint64_t disk_sectors) {
+                      uint64_t disk_sectors, const uint8_t *old_entries) {
     /* Protective MBR @LBA0 (type 0xEE, NOT the 0xEF ESP type) */
     mbr_build(lba0, NULL, 0);
     MbrEntry *pe = (MbrEntry *)(lba0 + MBR_PART_OFF);
@@ -260,6 +260,19 @@ static void gpt_build(uint8_t *lba0, uint8_t *hdr, uint8_t *entries,
         le64w((uint8_t *)&ge->first_lba, start);
         le64w((uint8_t *)&ge->last_lba, start + sectors - 1);
         if (parts[i].bootable) le64w((uint8_t *)&ge->attrs, 4);
+        /* Attributes are not part of CfsPartition, so a table rebuild would
+         * otherwise drop every type-specific bit — the live system
+         * partition's read-only flag would disappear the first time someone
+         * ran partadd/parttype.  Carry them over when the geometry shows the
+         * entry is the same partition; bit 2 stays owned by `bootable`. */
+        if (old_entries) {
+            const uint8_t *oe = old_entries + (size_t)slot * GPT_ENTRY_SIZE;
+            if (!memcmp(oe + 32, (const uint8_t *)ge + 32, 16)) {   /* first/last LBA */
+                uint64_t oa = le64r(oe + GPT_ENTRY_ATTRS_OFF);
+                uint64_t na = le64r((uint8_t *)ge + GPT_ENTRY_ATTRS_OFF);
+                le64w((uint8_t *)ge + GPT_ENTRY_ATTRS_OFF, (na & 4ULL) | (oa & ~4ULL));
+            }
+        }
         /* name: "cfs-partN" UTF-16LE */
         char nm[32];
         snprintf(nm, sizeof(nm), "cfs-part%d", slot + 1);
@@ -370,7 +383,19 @@ static int part_save(CFS *c) {
         uint64_t backup_lba = sectors - 1;
         uint64_t backup_off = backup_lba * MBR_SECTOR_SIZE - GPT_ENTRIES_BYTES;
 
-        gpt_build(lba0, hdr, entries, c->part_cache, c->part_n, sectors);
+        /* Snapshot the current table first: it is needed both for rollback
+         * and for gpt_build to carry over attribute bits it cannot see in
+         * CfsPartition (the live read-only flag). */
+        if (cfs_block_read(c, oldprim, GPT_TABLE_BYTES, 0) != (ssize_t)GPT_TABLE_BYTES ||
+            cfs_block_read(c, oldback, back_len, (off_t)backup_off) != (ssize_t)back_len) {
+            free(lba0); free(hdr); free(bhdr); free(entries);
+            free(prim); free(oldprim); free(back); free(oldback);
+            c->part_kind = -1;
+            return -1;
+        }
+
+        gpt_build(lba0, hdr, entries, c->part_cache, c->part_n, sectors,
+                  oldprim + MBR_SECTOR_SIZE + MBR_SECTOR_SIZE);   /* old entries @LBA2 */
 
         /* Backup header: same table, located at the last LBA and pointing at
          * the backup entry array (32 sectors before it). */
@@ -386,15 +411,6 @@ static int part_save(CFS *c) {
         memcpy(prim + MBR_SECTOR_SIZE, entries, GPT_ENTRIES_BYTES);
         memcpy(back, entries, GPT_ENTRIES_BYTES);
         memcpy(back + GPT_ENTRIES_BYTES, bhdr, MBR_SECTOR_SIZE);
-
-        /* Snapshot the current table for rollback. */
-        if (cfs_block_read(c, oldprim, GPT_TABLE_BYTES, 0) != (ssize_t)GPT_TABLE_BYTES ||
-            cfs_block_read(c, oldback, back_len, (off_t)backup_off) != (ssize_t)back_len) {
-            free(lba0); free(hdr); free(bhdr); free(entries);
-            free(prim); free(oldprim); free(back); free(oldback);
-            c->part_kind = -1;
-            return -1;
-        }
 
         int rc = 0, try_back = 1, try_prim = 0, try_mbr = 0;
         if (cfs_block_write(c, back, back_len, (off_t)backup_off) != 0) rc = -1;
@@ -649,4 +665,130 @@ int cfs_part_type(CFS *c, int idx, uint8_t mbr_type, const char *guid, int boota
         }
     }
     return -3;
+}
+
+/* ── GPT attributes ────────────────────────────────────────────── */
+/* Attributes (UEFI 2.x §5.3.3) are part of the raw table, not of the
+ * CfsPartition view, so these work on the on-disk copy.  A GPT partition's
+ * index is its entry slot + 1: gpt_parse() and gpt_build() both keep that
+ * mapping even after deletions leave empty slots in between. */
+static int gpt_entry_lookup(CFS *c, int idx, CfsPartition *p, int *slot_out) {
+    if (!c || !p || !slot_out) return -1;
+    if (part_load(c) != 0) return -1;
+    if (cfs_part_get(c, idx, p) != 0 || !p->is_gpt) return -2;
+    if (idx < 1 || idx > GPT_ENTRIES_MAX) return -1;
+    *slot_out = idx - 1;
+    return 0;
+}
+
+int cfs_part_attr_get(CFS *c, int idx, uint64_t *attrs) {
+    CfsPartition p, tmp;
+    int slot;
+    if (!attrs) return -1;
+    if (gpt_entry_lookup(c, idx, &p, &slot) != 0) return -1;
+    if (cfs_block_size(c) < GPT_TABLE_BYTES) return -1;
+
+    uint8_t *prim = malloc(GPT_TABLE_BYTES);
+    if (!prim) return -1;
+    if (cfs_block_read(c, prim, GPT_TABLE_BYTES, 0) != (ssize_t)GPT_TABLE_BYTES ||
+        gpt_parse(prim, GPT_TABLE_BYTES, &tmp, 1) < 0) {
+        free(prim);
+        return -1;
+    }
+    const uint8_t *ge = prim + 2 * MBR_SECTOR_SIZE + (size_t)slot * GPT_ENTRY_SIZE;
+    static const uint8_t zero[16] = {0};
+    if (!memcmp(ge, zero, 16)) { free(prim); return -1; }   /* empty slot */
+    *attrs = le64r(ge + GPT_ENTRY_ATTRS_OFF);
+    free(prim);
+    return 0;
+}
+
+int cfs_part_attr_set(CFS *c, int idx, uint64_t set, uint64_t clear) {
+    CfsPartition p, tmp;
+    int slot;
+    if (!c || !(c->flags & CFS_RDWR)) return -1;
+    if (gpt_entry_lookup(c, idx, &p, &slot) != 0) return -1;
+
+    uint64_t sz = cfs_block_size(c);
+    uint64_t sectors = sz / MBR_SECTOR_SIZE;
+    if (sz < GPT_TABLE_BYTES || sectors < GPT_MIN_DISK_SECT) return -1;
+    uint64_t backup_lba = sectors - 1;
+    uint64_t backup_off = backup_lba * MBR_SECTOR_SIZE - GPT_ENTRIES_BYTES;
+    size_t back_len = GPT_ENTRIES_BYTES + MBR_SECTOR_SIZE;
+
+    uint8_t *prim    = malloc(GPT_TABLE_BYTES);
+    uint8_t *oldprim = malloc(GPT_TABLE_BYTES);
+    uint8_t *back    = malloc(back_len);
+    uint8_t *oldback = malloc(back_len);
+    if (!prim || !oldprim || !back || !oldback) {
+        free(prim); free(oldprim); free(back); free(oldback);
+        return -1;
+    }
+    int fail = 0;
+    if (cfs_block_read(c, prim, GPT_TABLE_BYTES, 0) != (ssize_t)GPT_TABLE_BYTES ||
+        cfs_block_read(c, oldback, back_len, (off_t)backup_off) != (ssize_t)back_len)
+        fail = 1;
+    if (!fail) memcpy(oldprim, prim, GPT_TABLE_BYTES);   /* rollback copy */
+    if (!fail && gpt_parse(prim, GPT_TABLE_BYTES, &tmp, 1) < 0) fail = 1;
+
+    uint8_t *ep = prim + 2 * MBR_SECTOR_SIZE;
+    uint8_t *ge = ep + (size_t)slot * GPT_ENTRY_SIZE;
+    static const uint8_t zero[16] = {0};
+    if (!fail) {
+        /* The cache could be stale relative to the disk (another writer);
+         * only touch the slot if it still describes the partition asked for. */
+        uint64_t fl = le64r(ge + 32), ll = le64r(ge + 40);
+        if (!memcmp(ge, zero, 16) ||
+            fl != p.start / MBR_SECTOR_SIZE ||
+            ll != (p.start + p.size) / MBR_SECTOR_SIZE - 1)
+            fail = 1;
+    }
+    if (fail) {
+        free(prim); free(oldprim); free(back); free(oldback);
+        return -1;
+    }
+
+    /* Bit 2 (legacy bootable) is owned by the `bootable` flag — cfs_part_type
+     * is how that one changes; keeping it out of `set`/`clear` means the two
+     * APIs cannot disagree until the next table rebuild. */
+    uint64_t old = le64r(ge + GPT_ENTRY_ATTRS_OFF);
+    uint64_t bits = ((old | set) & ~clear) & ~4ULL;
+    le64w(ge + GPT_ENTRY_ATTRS_OFF, (old & 4ULL) | bits);
+
+    /* Primary header: entries CRC, then the header CRC over the same 92
+     * bytes, with the crc field zeroed while it is computed. */
+    le32w(prim + MBR_SECTOR_SIZE + 88, cfs_crc32(ep, GPT_ENTRIES_BYTES));
+    le32w(prim + MBR_SECTOR_SIZE + 16, 0);
+    le32w(prim + MBR_SECTOR_SIZE + 16, cfs_crc32(prim + MBR_SECTOR_SIZE, 92));
+
+    /* Backup: same entries, a header that points at its own location. */
+    memcpy(back, ep, GPT_ENTRIES_BYTES);
+    memcpy(back + GPT_ENTRIES_BYTES, prim + MBR_SECTOR_SIZE, MBR_SECTOR_SIZE);
+    GptHeader *bh = (GptHeader *)(back + GPT_ENTRIES_BYTES);
+    le64w((uint8_t *)&bh->cur_lba, backup_lba);
+    le64w((uint8_t *)&bh->backup_lba, 1);
+    le64w((uint8_t *)&bh->entries_lba, backup_lba - GPT_ENTRIES_BYTES / MBR_SECTOR_SIZE);
+    le32w((uint8_t *)&bh->hdr_crc, 0);
+    le32w((uint8_t *)&bh->hdr_crc, cfs_crc32(back + GPT_ENTRIES_BYTES, 92));
+
+    /* Same order as part_save: backup first, then the primary image.  A
+     * failure restores what was read, so the table is never half-updated. */
+    int rc = 0, try_back = 1, try_prim = 0;
+    if (cfs_block_write(c, back, back_len, (off_t)backup_off) != 0) rc = -1;
+    else {
+        try_prim = 1;
+        if (cfs_block_write(c, prim + MBR_SECTOR_SIZE,
+                            GPT_TABLE_BYTES - MBR_SECTOR_SIZE, MBR_SECTOR_SIZE) != 0)
+            rc = -1;
+    }
+    if (rc != 0) {
+        if (try_prim)
+            cfs_block_write(c, oldprim + MBR_SECTOR_SIZE,
+                            GPT_TABLE_BYTES - MBR_SECTOR_SIZE, MBR_SECTOR_SIZE);
+        if (try_back)
+            cfs_block_write(c, oldback, back_len, (off_t)backup_off);
+    }
+    free(prim); free(oldprim); free(back); free(oldback);
+    cfs_part_invalidate(c);
+    return rc;
 }

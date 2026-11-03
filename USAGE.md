@@ -153,11 +153,40 @@ sudo umount /mnt/disk && sudo losetup -d /dev/loop0
 Installing from an ISO:
 
 ```sh
+# Live media: GPT, system partition marked read-only, no persistence
+./cfs-tool install alpine.iso 1G live.cfs --live
+
+# ... plus a persistent ext4 partition at the end of the disk
+./cfs-tool install alpine.iso 1G live.cfs --live --persistent 256M
+
+# "install into partition n" on n equal Linux partitions (MBR; -g for GPT)
 ./cfs-tool install alpine.iso 1G root.cfs -p 1
+
+# No partition table at all (tests / stand-alone filesystem; not a disk)
+./cfs-tool install alpine.iso 64M bare.cfs --bare
 ```
 
-This is `mkfs ext4 -p 1` followed by unpacking the ISO; the result boots when
-the container is exported and loop-mounted (or attached as a block device).
+`install` always needs a layout.  Without one it exits non-zero and prints a
+usage hint instead of silently formatting the bare device.
+
+The `--live` layout is:
+
+| # | Contents | Type | Flags |
+|---|----------|------|-------|
+| 1 | ext4 holding the ISO tree | Linux filesystem | GPT read-only (attribute bit 60) |
+| 2 | empty ext4, only with `--persistent <size>` | Linux filesystem | — |
+
+Partitions start on 1MiB boundaries and the system partition ends before the
+backup GPT; the `--persistent` size is rounded up to a whole MiB.  `--mbr`
+replaces GPT with MBR; MBR has no read-only attribute,
+so the system partition is not marked read-only (the command warns).  No
+bootloader (El Torito, GRUB, extlinux) is written: the result is a real disk,
+but making it boot is a separate step.
+
+`-p <n>` creates *n* equal Linux (0x83) partitions and installs into
+partition *n*.  `--bare` keeps the old behaviour of formatting the whole
+device with no table; it is not a disk layout and exists for tests and
+stand-alone filesystems.
 
 Partition table editing, when you need it:
 

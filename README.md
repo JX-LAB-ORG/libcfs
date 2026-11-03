@@ -198,7 +198,9 @@ path the process resolves is real by the time the kernel sees it.
 | `mkfs <type> <size> <cfs> [-p n] [-g] [--disk ssd\|hdd\|usb\|sd]` | format |
 | `flash init\|info\|read\|write\|erase\|bad` | create and access a `@flash.<tag>` medium |
 | `disktype <cfs> [kind]` | query or set the drive identity |
-| `install <iso> <size> <cfs> [-p n] [-g]` | install ext4 from an ISO |
+| `install <iso> <size> <cfs> --live [--persistent <size>] [--mbr]` | GPT live media: read-only system partition + optional persistent |
+| `install <iso> <size> <cfs> -p n [-g]` | n equal Linux partitions, install into partition n |
+| `install <iso> <size> <cfs> --bare` | whole device, no partition table (tests) |
 | `partlabel` / `partadd` / `partdel` / `parttype` / `partlist` / `partwrite` | partition table |
 | `dedup <cfs> [--stats] [--dry] [--no-compact] [--gc]` | merge / dedup / reclaim |
 | `compact <cfs>` | rewrite and reclaim orphaned blocks |
