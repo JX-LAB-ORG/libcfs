@@ -255,6 +255,12 @@ static void install_usage(const char *prog) {
         "       %s install <iso> <size> <out.cfs> -p <n> [-g] [--raw]\n"
         "       %s install <iso> <size> <out.cfs> --bare [--raw]\n"
         "  size:  disk size, e.g. 1G (the ISO must fit)\n"
+        "  --uefi: make the disk UEFI-bootable: an EFI system partition\n"
+        "          first (FAT, type 0xEF, GPT EFI GUID), holding the ISO's\n"
+        "          El Torito EFI image verbatim; the system partition then\n"
+        "          holds the ISO tree.  --esp <size> overrides the 32MB\n"
+        "          default; the ESP is never smaller than the image.\n"
+        "          --uefi --live marks the system partition read-only.\n"
         "  --live: live-media layout, GPT by default:\n"
         "          partition 1 = system, ext4 with the ISO tree, marked\n"
         "                        read-only via GPT attribute bit 60\n"
@@ -267,7 +273,7 @@ static void install_usage(const char *prog) {
         "          partition <n>; -g builds a GPT instead of an MBR\n"
         "  --bare: format the whole device, no partition table.  This is not a\n"
         "          disk layout; it exists for tests and stand-alone filesystems.\n"
-        "  No layout flag is an error: choose --live, -p <n>, or --bare.\n",
+        "  No layout flag is an error: choose --live, --uefi, -p <n>, or --bare.\n",
         prog, prog, prog);
 }
 
@@ -281,7 +287,8 @@ static void install_usage(const char *prog) {
  * -3 persistent partition leaves too little for the system, -4 the ISO does
  * not fit the system partition, -5 --persistent size overflows the MiB
  * rounding (and so would wrap to 0 and look usable). */
-static int live_layout(uint64_t disk_sz, uint64_t iso_sz, uint64_t persist_sz,
+static int live_layout(uint64_t disk_sz, uint64_t iso_sz, uint64_t root_sz,
+                       int has_root, uint64_t persist_sz,
                        int has_persist, uint64_t *sys_start, uint64_t *sys_sz,
                        uint64_t *per_start, uint64_t *per_sz) {
     uint64_t sectors = disk_sz / MBR_SECTOR_SIZE;
@@ -302,6 +309,15 @@ static int live_layout(uint64_t disk_sz, uint64_t iso_sz, uint64_t persist_sz,
         per_off = usable_end - per;
     }
     uint64_t sys = per_off - start;
+    /* --root sizes the system partition explicitly; without it the system
+     * takes everything between the table start and the persistent
+     * partition, which is the "the whole disk is /" install. */
+    if (has_root) {
+        if (root_sz == 0) return -2;
+        if (root_sz > UINT64_MAX - (LIVE_ALIGN - 1)) return -5;
+        sys = (root_sz + LIVE_ALIGN - 1) & ~(LIVE_ALIGN - 1);
+        if (sys > per_off - start) return -3;
+    }
     /* Publish the geometry first so the caller's error message names the
      * size that actually failed, not the previous value. */
     *sys_start = start;
@@ -810,10 +826,28 @@ int main(int argc, char *argv[]) {
         const char *iso_path = argv[2], *size_str = argv[3], *out = argv[4];
         int part = 0, part_req = 0, gpt = 0, raw = 0;
         int live = 0, bare = 0, mbr = 0, persist_req = 0;
-        uint64_t persist_sz = 0;
+        int uefi = 0, esp_req = 0, root_req = 0;
+        uint64_t persist_sz = 0, esp_sz = 0, root_sz = 0;
         for (int i = 5; i < argc; i++) {
             if (!strcmp(argv[i], "-p") && i + 1 < argc) { part = atoi(argv[++i]); part_req = 1; }
             else if (!strcmp(argv[i], "--live")) live = 1;
+            else if (!strcmp(argv[i], "--uefi")) uefi = 1;
+            else if (!strcmp(argv[i], "--root")) {
+                if (i + 1 >= argc) { fprintf(stderr, "install: --root needs a size\n"); return 1; }
+                if (parse_flash_size(argv[++i], &root_sz) != 0) {
+                    fprintf(stderr, "install: bad --root size '%s' (bytes, or K/M/G suffix)\n", argv[i]);
+                    return 1;
+                }
+                root_req = 1;
+            }
+            else if (!strcmp(argv[i], "--esp")) {
+                if (i + 1 >= argc) { fprintf(stderr, "install: --esp needs a size\n"); return 1; }
+                if (parse_flash_size(argv[++i], &esp_sz) != 0) {
+                    fprintf(stderr, "install: bad --esp size '%s' (bytes, or K/M/G suffix)\n", argv[i]);
+                    return 1;
+                }
+                esp_req = 1;
+            }
             else if (!strcmp(argv[i], "--bare")) bare = 1;
             else if (!strcmp(argv[i], "--mbr")) mbr = 1;
             else if (!strcmp(argv[i], "-g")) gpt = 1;
@@ -832,6 +866,14 @@ int main(int argc, char *argv[]) {
                 return 1;
             }
         }
+        if (uefi && (part_req || bare)) {
+            fprintf(stderr, "install: --uefi builds its own layout; drop -p/--bare\n");
+            return 1;
+        }
+        if (esp_req && !uefi) {
+            fprintf(stderr, "install: --esp only makes sense with --uefi\n");
+            return 1;
+        }
         if (part_req && part < 1) {
             fprintf(stderr, "install: -p needs a partition number >= 1\n");
             return 1;
@@ -840,7 +882,7 @@ int main(int argc, char *argv[]) {
             fprintf(stderr, "install: choose exactly one of --live, -p <n>, --bare\n");
             return 1;
         }
-        if (!part_req && !live && !bare) {
+        if (!part_req && !live && !bare && !uefi) {
             fprintf(stderr, "install: refusing to format the bare device: that is not a disk layout.\n");
             fprintf(stderr, "install: pass --live, -p <n>, or --bare (tests/stand-alone filesystem).\n");
             install_usage(argv[0]);
@@ -878,8 +920,83 @@ int main(int argc, char *argv[]) {
         /* Work out the live layout before creating the output: a size error
          * must not leave a half-built image behind. */
         uint64_t sys_start = 0, sys_sz = disk_sz, per_start = 0, per_sz = 0;
-        if (live) {
-            int lr = live_layout(disk_sz, (uint64_t)isz, persist_sz, persist_req,
+        uint64_t esp_start = 0, esp_len = 0;
+        const uint8_t *efi_img = NULL;
+        size_t efi_len = 0;
+        if (uefi) {
+            /* The ISO's El Torito EFI entry is a FAT disk image holding the
+             * loader (Alpine: EFI/BOOT/BOOTX64.EFI, 1.44MB of FAT12).  A real
+             * installer puts that on the ESP, so we lay out an ESP first and
+             * write the image into it; the rest of the disk is the system. */
+            IsoFs *bfs = iso9660_open(iso, (size_t)isz);
+            if (!bfs) {
+                fprintf(stderr, "install: %s is not a readable ISO9660 image\n", iso_path);
+                free(iso); return 1;
+            }
+            int nb = iso9660_boot_count(bfs), found = -1;
+            for (int i = 0; i < nb; i++) {
+                IsoBootEntry be;
+                if (iso9660_boot_entry(bfs, i, &be) == 0 &&
+                    be.platform == ISO_BOOT_PLATFORM_EFI) { found = i; break; }
+            }
+            if (found < 0 || iso9660_boot_image(bfs, found, &efi_img, &efi_len) != 0) {
+                fprintf(stderr, "install: %s carries no El Torito EFI boot image; cannot build an ESP\n",
+                        iso_path);
+                iso9660_close(bfs); free(iso); return 1;
+            }
+            iso9660_close(bfs);            /* efi_img points into `iso`, still ours */
+
+            uint64_t want = esp_req ? esp_sz : (32ULL << 20);
+            uint64_t need = (efi_len + LIVE_ALIGN - 1) & ~(LIVE_ALIGN - 1);
+            if (want < need) want = need;
+            esp_len = (want + LIVE_ALIGN - 1) & ~(LIVE_ALIGN - 1);
+            esp_start = LIVE_ALIGN;        /* LBA 2048, where the table starts */
+
+            uint64_t usable_end = (disk_sz / MBR_SECTOR_SIZE - GPT_LAST_USABLE_RESERVE)
+                                  * MBR_SECTOR_SIZE;
+            uint64_t per = 0;
+            if (persist_req) {
+                if (persist_sz == 0) {
+                    fprintf(stderr, "install: --persistent needs a non-zero size\n");
+                    free(iso); return 1;
+                }
+                if (persist_sz > UINT64_MAX - (LIVE_ALIGN - 1)) {
+                    fprintf(stderr, "install: --persistent size is too large\n");
+                    free(iso); return 1;
+                }
+                per = (persist_sz + LIVE_ALIGN - 1) & ~(LIVE_ALIGN - 1);
+            }
+            if (esp_start + esp_len >= usable_end ||
+                usable_end - esp_start - esp_len - per < (4ULL << 20)) {
+                fprintf(stderr, "install: no room for a %llu MB ESP plus a system partition on a %llu MB disk\n",
+                        (unsigned long long)(esp_len >> 20), (unsigned long long)(disk_sz >> 20));
+                free(iso); return 1;
+            }
+            sys_start = esp_start + esp_len;
+            if (root_req) {
+                if (root_sz == 0 || root_sz > UINT64_MAX - (LIVE_ALIGN - 1)) {
+                    fprintf(stderr, "install: bad --root size\n");
+                    free(iso); return 1;
+                }
+                sys_sz = (root_sz + LIVE_ALIGN - 1) & ~(LIVE_ALIGN - 1);
+                if (sys_sz > usable_end - per - sys_start) {
+                    fprintf(stderr, "install: --root %llu MB does not fit next to the ESP and persistent partition\n",
+                            (unsigned long long)(root_sz >> 20));
+                    free(iso); return 1;
+                }
+            } else {
+                sys_sz = usable_end - per - sys_start;
+            }
+            per_start = usable_end - per;
+            per_sz = per;
+            if (sys_sz < (uint64_t)isz) {
+                fprintf(stderr, "install: ISO (%zu B) does not fit the %llu MB system partition\n",
+                        isz, (unsigned long long)(sys_sz >> 20));
+                free(iso); return 1;
+            }
+        } else if (live) {
+            int lr = live_layout(disk_sz, (uint64_t)isz, root_sz, root_req,
+                                 persist_sz, persist_req,
                                  &sys_start, &sys_sz, &per_start, &per_sz);
             if (lr != 0) {
                 if (lr == -2)
@@ -921,20 +1038,31 @@ int main(int argc, char *argv[]) {
         if (raw && cfs_set_raw(c) != 0) { fprintf(stderr, "install: set raw failed\n"); cfs_close(c); unlink(tmpout); free(tmpout); free(iso); return 1; }
         cfs_block_resize(c, disk_sz);
 
-        int rc, sys_idx = 0, per_idx = 0;
+        int rc, sys_idx = 0, per_idx = 0, esp_idx = 0;
         uint64_t base = 0, fsize = disk_sz;
-        if (live) {
+        if (uefi || live) {
             int kind = mbr ? CFS_PART_MBR : CFS_PART_GPT;
             if (cfs_part_label(c, kind) != 0) {
                 fprintf(stderr, "install: could not create the %s partition table\n", mbr ? "MBR" : "GPT");
                 cfs_close(c); unlink(tmpout); free(tmpout); free(iso); return 1;
             }
+            if (uefi) {
+                /* EFI system partition: FAT, typed as such (the GPT GUID
+                 * follows from the MBR type byte), so firmware finds it. */
+                esp_idx = cfs_part_add(c, esp_start, esp_len, MBR_TYPE_EFI, NULL, 0);
+                if (esp_idx < 1) {
+                    fprintf(stderr, "install: ESP setup failed (%d)\n", esp_idx);
+                    cfs_close(c); unlink(tmpout); free(tmpout); free(iso); return 1;
+                }
+            }
             /* The read-only attribute goes into the same save that creates
              * the system partition, so there is no window in which a valid
              * table describes a system partition without it. */
+            /* Read-only only for a live medium: an installed system must be
+             * writable. */
             sys_idx = cfs_part_add_attrs(c, sys_start, sys_sz, MBR_TYPE_LINUX,
                                          NULL, 0,
-                                         mbr ? 0 : GPT_ATTR_READ_ONLY);
+                                         (live && !mbr) ? GPT_ATTR_READ_ONLY : 0);
             if (sys_idx < 1) {
                 fprintf(stderr, "install: system partition setup failed (%d)\n", sys_idx);
                 cfs_close(c); unlink(tmpout); free(tmpout); free(iso); return 1;
@@ -963,6 +1091,15 @@ int main(int argc, char *argv[]) {
         }
 
         rc = cfs_mkfs_ext4_install(c, base, fsize, iso, (size_t)isz);
+        if (rc == 0 && uefi) {
+            /* "Burn" the ISO's EFI image into the ESP the way a real install
+             * does: the image is a complete FAT volume, so writing its bytes
+             * at the partition start is a valid ESP. */
+            if (cfs_block_write(c, efi_img, efi_len, (off_t)esp_start) != 0) {
+                fprintf(stderr, "install: writing the EFI image into the ESP failed\n");
+                rc = -1;
+            }
+        }
         if (rc == 0 && persist_req) {
             /* The persistent partition is formatted from the same inputs, so
              * it takes the same fixed timestamp: installing one ISO twice

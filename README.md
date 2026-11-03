@@ -199,6 +199,7 @@ path the process resolves is real by the time the kernel sees it.
 | `flash init\|info\|read\|write\|erase\|bad` | create and access a `@flash.<tag>` medium |
 | `disktype <cfs> [kind]` | query or set the drive identity |
 | `install <iso> <size> <cfs> --live [--persistent <size>] [--mbr]` | GPT live media: read-only system partition + optional persistent |
+| `install <iso> <size> <cfs> --uefi [--esp <size>] [--root <size>]` | UEFI-bootable disk: ESP with the ISO's EFI loader + system partition |
 | `install <iso> <size> <cfs> -p n [-g]` | n equal Linux partitions, install into partition n |
 | `install <iso> <size> <cfs> --bare` | whole device, no partition table (tests) |
 | `partlabel` / `partadd` / `partdel` / `parttype` / `partlist` / `partwrite` | partition table |

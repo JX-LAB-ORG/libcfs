@@ -159,6 +159,13 @@ Installing from an ISO:
 # ... plus a persistent ext4 partition at the end of the disk
 ./cfs-tool install alpine.iso 1G live.cfs --live --persistent 256M
 
+# UEFI-bootable disk: an ESP holding the ISO's El Torito EFI image, then the
+# ISO tree on a writable system partition (--uefi --live makes it read-only)
+./cfs-tool install alpine.iso 1G uefi.cfs --uefi
+
+# Size the system partition explicitly; the rest of the disk stays unallocated
+./cfs-tool install alpine.iso 1G uefi.cfs --uefi --root 512M --esp 64M
+
 # "install into partition n" on n equal Linux partitions (MBR; -g for GPT)
 ./cfs-tool install alpine.iso 1G root.cfs -p 1
 
@@ -176,8 +183,16 @@ The `--live` layout is:
 | 1 | ext4 holding the ISO tree | Linux filesystem | GPT read-only (attribute bit 60) |
 | 2 | empty ext4, only with `--persistent <size>` | Linux filesystem | — |
 
+The `--uefi` layout puts an EFI system partition first (FAT, type 0xEF, GPT
+EFI GUID) and writes the ISO's El Torito EFI image into it verbatim — that
+image is the firmware's loader (Alpine's holds `EFI/BOOT/BOOTX64.EFI`).  The
+ESP is 32MiB by default (`--esp` overrides it, never below the image size),
+and the system partition takes the rest unless `--root` gives a size, in
+which case the remaining space is left unallocated.
+
 Partitions start on 1MiB boundaries and the system partition ends before the
-backup GPT; the `--persistent` size is rounded up to a whole MiB.  `--mbr`
+backup GPT; the `--persistent` and `--root` sizes are rounded up to a whole
+MiB.  `--mbr`
 replaces GPT with MBR; MBR has no read-only attribute,
 so the system partition is not marked read-only (the command warns).  No
 bootloader (El Torito, GRUB, extlinux) is written: the result is a real disk,
