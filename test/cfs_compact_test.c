@@ -1,5 +1,6 @@
 #define _GNU_SOURCE
 #include <stdio.h>
+#include "scratch.h"
 #include <stdlib.h>
 #include <string.h>
 #include <errno.h>
@@ -16,10 +17,10 @@ int main(void) {
 
     /* ──────────── compact basic ─────────────────────────────── */
     fprintf(stderr, "=== Compact Basic ===\n");
-    unlink("/tmp/test_compact.cfs");
+    unlink(scratch_path("test_compact.cfs"));
 
     /* Create container with files, overwrite some to create orphans */
-    CFS *c = cfs_create("/tmp/test_compact.cfs");
+    CFS *c = cfs_create(scratch_path("test_compact.cfs"));
     T(c != NULL, "create");
 
     uint8_t d1[512]; for (int i = 0; i < 512; i++) d1[i] = (uint8_t)(i & 0xFF);
@@ -33,14 +34,14 @@ int main(void) {
 
     /* Get file sizes before compact */
     struct stat st;
-    stat("/tmp/test_compact.cfs", &st);
+    stat(scratch_path("test_compact.cfs"), &st);
     off_t before = st.st_size;
     fprintf(stderr, "  before compact: %lld bytes\n", (long long)before);
 
     /* Compact */
     T(cfs_compact(c) == 0, "compact");
 
-    stat("/tmp/test_compact.cfs", &st);
+    stat(scratch_path("test_compact.cfs"), &st);
     off_t after = st.st_size;
     fprintf(stderr, "  after compact: %lld bytes\n", (long long)after);
     T(after <= before, "compact reduced size");
@@ -66,17 +67,17 @@ int main(void) {
     cfs_close(c);
 
     /* Reopen — verify persistent */
-    c = cfs_open("/tmp/test_compact.cfs", CFS_RDONLY);
+    c = cfs_open(scratch_path("test_compact.cfs"), CFS_RDONLY);
     T(c != NULL, "reopen after compact");
     b1 = cfs_read_all(c, "file1.bin", &sz);
     T(b1 && sz == 512, "reopen file1 size ok");
     free(b1);
     cfs_close(c);
-    unlink("/tmp/test_compact.cfs");
+    unlink(scratch_path("test_compact.cfs"));
 
     /* ──────────── unpack test ────────────────────────────────── */
     fprintf(stderr, "\n=== Unpack ===\n");
-    c = cfs_create("/tmp/test_unpack.cfs");
+    c = cfs_create(scratch_path("test_unpack.cfs"));
     T(c != NULL, "create for unpack");
 
     uint8_t ud[2048];
@@ -86,16 +87,16 @@ int main(void) {
     T(cfs_finalise(c) == 0, "finalise unpack");
     cfs_close(c);
 
-    c = cfs_open("/tmp/test_unpack.cfs", CFS_RDONLY);
+    c = cfs_open(scratch_path("test_unpack.cfs"), CFS_RDONLY);
     T(c != NULL, "reopen for unpack");
 
     /* Unpack to /tmp */
     system("rm -rf /tmp/cfs_unpack_test");
-    T(cfs_unpack(c, "docs/deep/readme.txt", "/tmp/cfs_unpack_test/docs/deep/readme.txt") == 0, "unpack deep file");
-    T(cfs_unpack(c, "data.bin", "/tmp/cfs_unpack_test/data.bin") == 0, "unpack data.bin");
+    T(cfs_unpack(c, "docs/deep/readme.txt", scratch_path("cfs_unpack_test/docs/deep/readme.txt")) == 0, "unpack deep file");
+    T(cfs_unpack(c, "data.bin", scratch_path("cfs_unpack_test/data.bin")) == 0, "unpack data.bin");
 
     /* Verify unpacked files */
-    FILE *f = fopen("/tmp/cfs_unpack_test/docs/deep/readme.txt", "r");
+    FILE *f = fopen(scratch_path("cfs_unpack_test/docs/deep/readme.txt"), "r");
     T(f != NULL, "unpacked file exists");
     if (f) {
         char buf[64];
@@ -103,7 +104,7 @@ int main(void) {
         T(nr == 11 && !memcmp(buf, "Hello docs\n", 11), "unpacked content match");
         fclose(f);
     }
-    f = fopen("/tmp/cfs_unpack_test/data.bin", "rb");
+    f = fopen(scratch_path("cfs_unpack_test/data.bin"), "rb");
     T(f != NULL, "unpacked data.bin exists");
     if (f) {
         uint8_t buf2[2048];
@@ -113,7 +114,7 @@ int main(void) {
     }
     system("rm -rf /tmp/cfs_unpack_test");
     cfs_close(c);
-    unlink("/tmp/test_unpack.cfs");
+    unlink(scratch_path("test_unpack.cfs"));
 
     fprintf(stderr, "\n=== %d failures ===\n", failures);
     return failures ? 1 : 0;

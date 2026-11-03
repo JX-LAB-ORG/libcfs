@@ -32,6 +32,7 @@
  */
 #define _GNU_SOURCE
 #include "../cfs.h"
+#include "scratch.h"
 #include "../cfs_format.h"
 #include <stdio.h>
 #include <stdlib.h>
@@ -142,7 +143,7 @@ static int run_with_timeout(int (*fn)(void), int secs) {
 
 /* ═══ 1. append cursor collision ═══════════════════════════════ */
 static void case_cursor_collision(void) {
-    const char *path = "/tmp/fixa_cursor.cfs";
+    const char *path = scratch_path("fixa_cursor.cfs");
     unlink(path);
     CFS *c = cfs_create(path);
     CHECK(c != NULL, "cursor: create");
@@ -182,7 +183,7 @@ static void case_cursor_collision(void) {
  * the new block at the cursor and used to leave the cursor there, so the
  * @store slab flushed by the following sync landed on top of it. */
 static void case_cursor_collision_block(void) {
-    const char *path = "/tmp/fixa_cursor_blk.cfs";
+    const char *path = scratch_path("fixa_cursor_blk.cfs");
     unlink(path);
     CFS *c = cfs_create(path);
     CHECK(c != NULL, "cursor-blk: create");
@@ -225,7 +226,7 @@ static void case_cursor_collision_block(void) {
 
 /* ═══ 2. gc leaves pend_off stale ═════════════════════════════ */
 static void case_gc_cursor(void) {
-    const char *path = "/tmp/fixa_gc.cfs";
+    const char *path = scratch_path("fixa_gc.cfs");
     unlink(path);
     CFS *c = cfs_create(path);
     CHECK(c != NULL, "gc: create");
@@ -269,7 +270,7 @@ static void case_gc_cursor(void) {
 
 /* ═══ 3. pending flush drops data on failure ══════════════════ */
 static void case_pend_failure(void) {
-    const char *path = "/tmp/fixa_pend.cfs";
+    const char *path = scratch_path("fixa_pend.cfs");
     uint8_t buf[2048];
     fill(buf, sizeof buf, 31);
 
@@ -315,7 +316,7 @@ static void case_pend_failure(void) {
 
 /* ═══ 4. unlink/rename leaves the table cache stale ═══════════ */
 static void case_rename_cache(void) {
-    const char *path = "/tmp/fixa_cache.cfs";
+    const char *path = scratch_path("fixa_cache.cfs");
     unlink(path);
     CFS *c = cfs_create(path);
     CHECK(c != NULL, "cache: create");
@@ -347,7 +348,7 @@ static void case_rename_cache(void) {
 
 /* ═══ 5. cfs_dedup_write use-after-free ═══════════════════════ */
 static void case_dedup_uaf(void) {
-    const char *path = "/tmp/fixa_uaf.cfs";
+    const char *path = scratch_path("fixa_uaf.cfs");
     unlink(path);
     CFS *c = cfs_create(path);
     CHECK(c != NULL, "uaf: create");
@@ -396,7 +397,7 @@ static int spin_verify_rc(void) {
 }
 
 static void case_short_table(void) {
-    const char *path = "/tmp/fixa_short.cfs";
+    const char *path = scratch_path("fixa_short.cfs");
     unlink(path);
     CFS *c = cfs_create(path);
     CHECK(c != NULL, "short: create");
@@ -441,7 +442,7 @@ static void case_short_table(void) {
 
 /* ═══ 7. rename loses unflushed table edits ═══════════════════ */
 static void case_rename_dirty(void) {
-    const char *path = "/tmp/fixa_rendirty.cfs";
+    const char *path = scratch_path("fixa_rendirty.cfs");
     unlink(path);
     CFS *c = cfs_create(path);
     CHECK(c != NULL, "ren-dirty: create");
@@ -470,7 +471,7 @@ static void case_rename_dirty(void) {
 
 /* ═══ 8. unlink reports failure but applies the change ═══════ */
 static void case_unlink_failure(void) {
-    const char *path = "/tmp/fixa_unlink.cfs";
+    const char *path = scratch_path("fixa_unlink.cfs");
     unlink(path);
     CFS *c = cfs_create(path);
     CHECK(c != NULL, "unlink: create");
@@ -502,7 +503,7 @@ static void case_unlink_failure(void) {
 
 /* ═══ 9. resize is grow-only and says so ═════════════════════ */
 static void case_resize_shrink(void) {
-    const char *path = "/tmp/fixa_resize.cfs";
+    const char *path = scratch_path("fixa_resize.cfs");
     unlink(path);
     CFS *c = cfs_create(path);
     CHECK(c != NULL, "resize: create");
@@ -518,7 +519,7 @@ static void case_resize_shrink(void) {
 
 /* ═══ 10. cfs_block_write is all-or-nothing ══════════════════ */
 static void case_block_write_atomic(void) {
-    const char *path = "/tmp/fixa_bwrite.cfs";
+    const char *path = scratch_path("fixa_bwrite.cfs");
     unlink(path);
     CFS *c = cfs_create(path);
     CHECK(c != NULL, "bwrite: create");
@@ -551,7 +552,7 @@ static void case_block_write_atomic(void) {
 
 /* ═══ 11. untouched sparse device verifies clean ═════════════ */
 static void case_sparse_verify(void) {
-    const char *path = "/tmp/fixa_sparse.cfs";
+    const char *path = scratch_path("fixa_sparse.cfs");
     unlink(path);
     CFS *c = cfs_create(path);
     CHECK(c != NULL, "sparse: create");
@@ -572,7 +573,7 @@ static void case_sparse_verify(void) {
 
 /* ═══ 12. a block never exceeds BLOCK_CHUNK ══════════════════ */
 static void case_block_chunk(void) {
-    const char *path = "/tmp/fixa_chunk.cfs";
+    const char *path = scratch_path("fixa_chunk.cfs");
     unlink(path);
     CFS *c = cfs_create(path);
     CHECK(c != NULL, "chunk: create");

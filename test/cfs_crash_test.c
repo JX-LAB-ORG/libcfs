@@ -20,6 +20,7 @@
  */
 #define _GNU_SOURCE
 #include <stdio.h>
+#include "scratch.h"
 #include <stdlib.h>
 #include <string.h>
 #include <unistd.h>
@@ -501,7 +502,8 @@ static void case_enospc(void) {
         fprintf(stderr, "  SKIP: `unshare -Ur -m` is not available here\n");
         return;
     }
-    char dir[] = "/tmp/cfs_crash_tmpfs.XXXXXX";
+    char dir[600];
+    snprintf(dir, sizeof dir, "%s/%s", scratch_dir(), "cfs_crash_tmpfs.XXXXXX");
     if (!mkdtemp(dir)) { CHECK(0, "mkdtemp for the tmpfs"); return; }
 
     char self[4096];

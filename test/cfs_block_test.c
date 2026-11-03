@@ -1,4 +1,5 @@
 #include "../cfs.h"
+#include "scratch.h"
 #include "../cfs_format.h"
 #include "../cfs_internal.h"
 #include "../libcpool/cpenc.h"
@@ -12,7 +13,7 @@ static int failed = 0;
 #define CHK(c,m) do{if(!(c)){failed++;fprintf(stderr,"  FAIL: %s\n",m);}else{fprintf(stderr,"  OK %s\n",m);}}while(0)
 
 #define DISK_SZ  (128ULL * 1024 * 1024)
-#define PATH     "/tmp/test_block.cfs"
+#define PATH     scratch_path("test_block.cfs")
 
 /* ── Test 1: shrink regression — writing at offset 0 must not shrink the disk ── */
 static void test_shrink_regression(void) {

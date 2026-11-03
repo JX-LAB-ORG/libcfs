@@ -15,6 +15,7 @@
  */
 #define _GNU_SOURCE
 #include "../cfs.h"
+#include "scratch.h"
 #include "../cfs_format.h"
 #include <stdint.h>
 #include <stddef.h>
@@ -26,7 +27,7 @@
 #include <sys/mman.h>
 
 #define PG 4096u
-#define TMP "/tmp/fuzz_cfs.cfs"
+#define TMP scratch_path("fuzz_cfs.cfs")
 #define MAX_READ (64u << 10)   /* deep decode has its own target */
 
 static uint8_t *guard_buf(size_t len, size_t *map_len, void **map_base) {

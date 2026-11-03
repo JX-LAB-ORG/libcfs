@@ -1,5 +1,6 @@
 #define _GNU_SOURCE
 #include <stdio.h>
+#include "scratch.h"
 #include <stdlib.h>
 #include <string.h>
 #include <errno.h>
@@ -24,7 +25,7 @@ int main(void) {
     setvbuf(stderr, NULL, _IONBF, 0);
     fprintf(stderr, "=== cfs_mkdir / cfs_unlink / cfs_ls ===\n");
 
-    CFS *c = cfs_create("/tmp/test_dir.cfs");
+    CFS *c = cfs_create(scratch_path("test_dir.cfs"));
     T(c != NULL, "cfs_create");
 
     /* Build a directory tree:
@@ -49,7 +50,7 @@ int main(void) {
 
     /* Reopen and list */
     fprintf(stderr, "\n--- Tree listing ---\n");
-    c = cfs_open("/tmp/test_dir.cfs", CFS_RDONLY);
+    c = cfs_open(scratch_path("test_dir.cfs"), CFS_RDONLY);
     T(c != NULL, "reopen");
 
     ls_debug(c, "");
@@ -77,7 +78,7 @@ int main(void) {
 
     /* Reopen RDWR to test unlink */
     fprintf(stderr, "\n--- Unlink tests ---\n");
-    c = cfs_open("/tmp/test_dir.cfs", CFS_RDWR);
+    c = cfs_open(scratch_path("test_dir.cfs"), CFS_RDWR);
     T(c != NULL, "reopen RDWR");
 
     /* Unlink a file */
@@ -103,7 +104,7 @@ int main(void) {
     cfs_close(c);
 
     /* Reopen RO, verify final state */
-    c = cfs_open("/tmp/test_dir.cfs", CFS_RDONLY);
+    c = cfs_open(scratch_path("test_dir.cfs"), CFS_RDONLY);
     ls_debug(c, "");
     cfs_close(c);
 

@@ -1,5 +1,6 @@
 #define _GNU_SOURCE
 #include <stdio.h>
+#include "scratch.h"
 #include <stdlib.h>
 #include <string.h>
 #include <errno.h>
@@ -15,7 +16,7 @@ int main(void) {
 
     /* ──────────── symlink ──────────────────────────────────── */
     fprintf(stderr, "=== Symlink ===\n");
-    CFS *c = cfs_create("/tmp/test_new.cfs");
+    CFS *c = cfs_create(scratch_path("test_new.cfs"));
     T(c != NULL, "create");
 
     T(cfs_symlink(c, "/etc/hosts", "hosts.link") == 0, "symlink hosts.link");
@@ -27,7 +28,7 @@ int main(void) {
     cfs_close(c);
 
     /* Read back */
-    c = cfs_open("/tmp/test_new.cfs", CFS_RDONLY);
+    c = cfs_open(scratch_path("test_new.cfs"), CFS_RDONLY);
     T(c != NULL, "reopen");
 
     char buf[256];
@@ -46,7 +47,7 @@ int main(void) {
 
     /* ──────────── truncate ──────────────────────────────────── */
     fprintf(stderr, "\n=== Truncate ===\n");
-    c = cfs_create("/tmp/test_trunc.cfs");
+    c = cfs_create(scratch_path("test_trunc.cfs"));
     T(c != NULL, "create");
 
     /* Create a file with known content */
@@ -56,7 +57,7 @@ int main(void) {
     T(cfs_finalise(c) == 0, "finalise");
     cfs_close(c);
 
-    c = cfs_open("/tmp/test_trunc.cfs", CFS_RDWR);
+    c = cfs_open(scratch_path("test_trunc.cfs"), CFS_RDWR);
     T(c != NULL, "reopen RDWR");
 
     /* Truncate to 1024 */
@@ -81,7 +82,7 @@ int main(void) {
 
     /* ──────────── rename ────────────────────────────────────── */
     fprintf(stderr, "\n=== Rename ===\n");
-    c = cfs_create("/tmp/test_ren.cfs");
+    c = cfs_create(scratch_path("test_ren.cfs"));
     T(c != NULL, "create");
 
     T(cfs_add_file(c, "oldname.txt", "hello", 5) == 0, "add oldname.txt");
@@ -90,7 +91,7 @@ int main(void) {
     T(cfs_finalise(c) == 0, "finalise");
     cfs_close(c);
 
-    c = cfs_open("/tmp/test_ren.cfs", CFS_RDWR);
+    c = cfs_open(scratch_path("test_ren.cfs"), CFS_RDWR);
     T(c != NULL, "reopen RDWR");
 
     /* Rename file */
@@ -112,7 +113,7 @@ int main(void) {
 
     /* ──────────── utimens / chmod / chown ──────────────────── */
     fprintf(stderr, "\n=== Utimens/Chmod/Chown ===\n");
-    c = cfs_open("/tmp/test_ren.cfs", CFS_RDWR);
+    c = cfs_open(scratch_path("test_ren.cfs"), CFS_RDWR);
     T(c != NULL, "reopen");
 
     /* utimens should update mtime */
@@ -130,7 +131,7 @@ int main(void) {
 
     /* ──────────── large file ─────────────────────────────────── */
     fprintf(stderr, "\n=== Large File ===\n");
-    c = cfs_create("/tmp/test_large.cfs");
+    c = cfs_create(scratch_path("test_large.cfs"));
     T(c != NULL, "create");
 
     /* Write a file with content to test block-split path (>64MB not practical in test,
@@ -141,7 +142,7 @@ int main(void) {
     T(cfs_finalise(c) == 0, "finalise");
     cfs_close(c);
 
-    c = cfs_open("/tmp/test_large.cfs", CFS_RDONLY);
+    c = cfs_open(scratch_path("test_large.cfs"), CFS_RDONLY);
     T(c != NULL, "reopen RO");
     void *lr = cfs_read_all(c, "large.bin", &sz);
     T(lr != NULL && sz == 131072, "read large size=128KB");

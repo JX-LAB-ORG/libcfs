@@ -1,4 +1,5 @@
 #include "../cfs.h"
+#include "scratch.h"
 #include "../cfs_part.h"
 #include <stdio.h>
 #include <stdlib.h>
@@ -8,7 +9,7 @@
 static int failed = 0;
 #define CHK(c,m) do{if(!(c)){failed++;fprintf(stderr,"  FAIL: %s\n",m);}else{fprintf(stderr,"  OK %s\n",m);}}while(0)
 
-#define PATH "/tmp/test_parts.cfs"
+#define PATH scratch_path("test_parts.cfs")
 #define DISK_SZ (64ULL * 1024 * 1024)
 
 static CFS *mk_disk(void) {

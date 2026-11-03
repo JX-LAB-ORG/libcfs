@@ -19,6 +19,7 @@
  * process by design.
  */
 #include "../cfs.h"
+#include "scratch.h"
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -246,7 +247,8 @@ int main(int argc, char **argv) {
     if (argc >= 4 && !strcmp(argv[1], "--child"))
         return child_run(argv[2], argv[3], argc >= 5 ? argv[4] : NULL);
 
-    char dir[] = "/tmp/cfs_block_trace.XXXXXX";
+    char dir[600];
+    snprintf(dir, sizeof dir, "%s/%s", scratch_dir(), "cfs_block_trace.XXXXXX");
     if (!mkdtemp(dir)) { fprintf(stderr, "mkdtemp: %s\n", strerror(errno)); return 1; }
     char cont[512], dig[512], tr[512], tr2[512];
     snprintf(cont, sizeof cont, "%s/disk.cfs", dir);

@@ -19,6 +19,7 @@
 
 #define _POSIX_C_SOURCE 200809L
 #include "iso_mk.h"
+#include "scratch.h"
 #include "ext2_read.h"
 #include "../cfs.h"
 #include "../cfs_iso9660.h"
@@ -126,7 +127,7 @@ static int collect_cb(const E2Entry *e, const uint8_t *data, void *ctx) {
  * rc; *walk_rc is the walker's rc (-1 when the install failed). */
 static int install_walk(const uint8_t *iso, size_t isz, int *walk_rc) {
     char cpath[128];
-    snprintf(cpath, sizeof(cpath), "/tmp/cfs_iso_rr_%d.cfs", (int)getpid());
+    snprintf(cpath, sizeof(cpath), scratch_path("cfs_iso_rr_%d.cfs"), (int)getpid());
     unlink(cpath);
     CFS *c = cfs_create(cpath);
     if (!c) { *walk_rc = -1; return -1; }

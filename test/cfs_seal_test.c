@@ -24,6 +24,7 @@
 
 #define _GNU_SOURCE
 #include <stdio.h>
+#include "scratch.h"
 #include <stdlib.h>
 #include <string.h>
 #include <stdint.h>
@@ -253,9 +254,9 @@ static int write_ec_keypair(const char *priv_path, const char *pub_path,
 
 static void test_cert(void) {
     fprintf(stderr, "=== S0 certificate wrap ===\n");
-    const char *rsa_p = "/tmp/cfs_seal_rsa.pem", *rsa_u = "/tmp/cfs_seal_rsa.pub";
-    const char *ec_p  = "/tmp/cfs_seal_ec.pem",  *ec_u  = "/tmp/cfs_seal_ec.pub";
-    const char *bad_p = "/tmp/cfs_seal_bad.pem", *bad_u = "/tmp/cfs_seal_bad.pub";
+    const char *rsa_p = scratch_path("cfs_seal_rsa.pem"), *rsa_u = scratch_path("cfs_seal_rsa.pub");
+    const char *ec_p  = scratch_path("cfs_seal_ec.pem"),  *ec_u  = scratch_path("cfs_seal_ec.pub");
+    const char *bad_p = scratch_path("cfs_seal_bad.pem"), *bad_u = scratch_path("cfs_seal_bad.pub");
     (void)rsa_p; (void)rsa_u;   /* RSA gets its own test below */
 
     CHK(write_ec_keypair(ec_p, ec_u, "P-256") == 0, "generated P-256 keypair");
@@ -283,7 +284,7 @@ static void test_cert(void) {
 
 /* RSA gets its own test so the bits argument is real. */
 static void test_cert_rsa(void) {
-    const char *priv = "/tmp/cfs_seal_rsa.pem", *pub = "/tmp/cfs_seal_rsa.pub";
+    const char *priv = scratch_path("cfs_seal_rsa.pem"), *pub = scratch_path("cfs_seal_rsa.pub");
     uint8_t sk[32], blob[CFS_SEAL_MAX_CERT_BLOB], back[32];
     size_t blen = 0, blen2 = 0;
 
@@ -727,8 +728,8 @@ static void test_cert_mode(void) {
     uint8_t *plain = malloc(len);
     fill_pattern(plain, len);
 
-    const char *priv = "/tmp/cfs_seal_ec.pem", *pub = "/tmp/cfs_seal_ec.pub";
-    const char *other = "/tmp/cfs_seal_bad.pem";
+    const char *priv = scratch_path("cfs_seal_ec.pem"), *pub = scratch_path("cfs_seal_ec.pub");
+    const char *other = scratch_path("cfs_seal_bad.pem");
 
     CfsSealKdfParams kdf = fast_params();
     CfsSealCreateOpts o;
@@ -938,12 +939,12 @@ int main(void) {
     test_default_params();
     test_timing();
 
-    unlink("/tmp/cfs_seal_rsa.pem");
-    unlink("/tmp/cfs_seal_rsa.pub");
-    unlink("/tmp/cfs_seal_ec.pem");
-    unlink("/tmp/cfs_seal_ec.pub");
-    unlink("/tmp/cfs_seal_bad.pem");
-    unlink("/tmp/cfs_seal_bad.pub");
+    unlink(scratch_path("cfs_seal_rsa.pem"));
+    unlink(scratch_path("cfs_seal_rsa.pub"));
+    unlink(scratch_path("cfs_seal_ec.pem"));
+    unlink(scratch_path("cfs_seal_ec.pub"));
+    unlink(scratch_path("cfs_seal_bad.pem"));
+    unlink(scratch_path("cfs_seal_bad.pub"));
 
     fprintf(stderr, "\n=== %d failures ===\n", failed);
     (void)checks;

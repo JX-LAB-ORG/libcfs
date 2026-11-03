@@ -1,4 +1,5 @@
 #include "../cfs.h"
+#include "scratch.h"
 #include "../cfs_format.h"
 #include <stdio.h>
 #include <stdlib.h>
@@ -14,7 +15,7 @@ static int failed=0;
 #define CHK(c,m) do{if(!(c)){failed++;fprintf(stderr,"  FAIL: %s\n",m);}else{fprintf(stderr,"  OK %s\n",m);}}while(0)
 
 int main(void) {
-    const char *path = "/tmp/test_libcfs.cfs";
+    const char *path = scratch_path("test_libcfs.cfs");
     unlink(path);
 
     /* Step 1: create container with 3 files */

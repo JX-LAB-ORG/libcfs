@@ -1,5 +1,6 @@
 #define _GNU_SOURCE
 #include "../cfs.h"
+#include "scratch.h"
 #include "../cfs_format.h"
 #include <stdio.h>
 #include <stdlib.h>
@@ -19,7 +20,7 @@ static int failures = 0;
 #define T(c, msg) do { if (!(c)) { fprintf(stderr, "FAIL: %s (errno=%d)\n", msg, errno); failures++; } \
                        else { fprintf(stderr, "  OK: %s\n", msg); } } while(0)
 
-#define PATH "/tmp/test_dedup_writepath.cfs"
+#define PATH scratch_path("test_dedup_writepath.cfs")
 #define SZ   (256 * 1024)
 #define N    12
 #define PATCH 32

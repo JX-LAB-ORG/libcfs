@@ -1,5 +1,6 @@
 #define _GNU_SOURCE
 #include "../cfs.h"
+#include "scratch.h"
 #include "../cfs_format.h"
 #include <stdio.h>
 #include <stdlib.h>
@@ -11,7 +12,7 @@ static int failures = 0;
 #define T(c, msg) do { if (!(c)) { fprintf(stderr, "FAIL: %s (errno=%d)\n", msg, errno); failures++; } \
                        else { fprintf(stderr, "  OK: %s\n", msg); } } while(0)
 
-#define PATH     "/tmp/test_dedup.cfs"
+#define PATH     scratch_path("test_dedup.cfs")
 
 #define TEXT_SZ  317
 #define BIG_SZ   (8ULL * 1024 * 1024 + 100 * 1024)   /* > 8MB, straddles the 8MB unit */

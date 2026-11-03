@@ -1,5 +1,6 @@
 #define _GNU_SOURCE
 #include "../cfs.h"
+#include "scratch.h"
 #include "../cfs_format.h"
 #include <stdio.h>
 #include <stdlib.h>
@@ -11,7 +12,7 @@ static int failures = 0;
 #define T(c, msg) do { if (!(c)) { fprintf(stderr, "FAIL: %s (errno=%d)\n", msg, errno); failures++; } \
                        else { fprintf(stderr, "  OK: %s\n", msg); } } while(0)
 
-#define PATH  "/tmp/test_dedup_write.cfs"
+#define PATH  scratch_path("test_dedup_write.cfs")
 #define SZ    (300 * 1024)
 #define ASZ   (2 * 1024 * 1024)      /* @block size */
 
@@ -135,7 +136,7 @@ int main(void) {
      * layer's own test cannot reach. */
     fprintf(stderr, "\n=== Quota through dedup ===\n");
     {
-        const char *pq = "/tmp/test_dedup_quota.cfs";
+        const char *pq = scratch_path("test_dedup_quota.cfs");
         unlink(pq);
         CFS *q = cfs_create(pq);
         T(q != NULL, "quota container");
@@ -175,7 +176,7 @@ int main(void) {
     /* ── maintenance, on its own container so @store starts small ── */
     fprintf(stderr, "\n=== GC ===\n");
     {
-        const char *p2 = "/tmp/test_dedup_gc.cfs";
+        const char *p2 = scratch_path("test_dedup_gc.cfs");
         unlink(p2);
         CFS *g = cfs_create(p2);
         T(g != NULL, "gc container");
