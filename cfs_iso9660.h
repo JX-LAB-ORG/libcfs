@@ -2,7 +2,12 @@
  * Parses the primary volume descriptor, walks directory extents
  * recursively, merges multi-extent files, strips ";N" version suffixes.
  * Rock Ridge (SUSP) entries NM/PX/TF/SL are parsed when present, including
- * CE continuation areas; without them the ISO base fields are used. */
+ * CE continuation areas; without them the ISO base fields are used.  Rock
+ * Ridge is only in effect when the root directory carries an SP entry, and
+ * hostile images are bounded: the directory walk has a depth limit and a
+ * visited-extent check, and CE continuation parsing has a per-image budget.
+ * Records that would install a duplicate name, an invalid ISO identifier or
+ * an empty/oversized symlink are skipped. */
 
 #ifndef CFS_ISO9660_H
 #define CFS_ISO9660_H
@@ -20,7 +25,8 @@ typedef struct {
     uint16_t mode;         /* RR PX mode incl. type bits; else 0755/0644 */
     uint32_t uid;          /* RR PX; 0 if absent */
     uint32_t gid;          /* RR PX; 0 if absent */
-    char     symlink[512]; /* link target when is_symlink, else "" */
+    char     symlink[4096];/* link target when is_symlink, else "" (an ext4
+                            * symlink lives in one 4KB block at most) */
 } IsoEntry;
 
 typedef struct IsoFs IsoFs;

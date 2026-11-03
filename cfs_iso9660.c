@@ -27,6 +27,18 @@
  * few hundred bytes at most (long names, deep SL chains). */
 #define RR_CE_MAX_LEN   (64 * 1024)
 #define RR_CE_MAX_DEPTH 8
+/* Depth alone does not bound the work: a 64KB CE area holds ~73 CE entries
+ * that each recurse, so a 2KB image can fan out exponentially.  These are
+ * per-image budgets for following CE continuations; when one runs out,
+ * Rock Ridge parsing stops for the rest of the image and the base 8.3
+ * names are used.  Real images stay far below both. */
+#define RR_CE_MAX_ENTRIES 4096
+#define RR_CE_MAX_BYTES   (4u * 1024u * 1024u)
+
+/* Directory nesting limit.  Real trees are nowhere near this; a chain of
+ * records (or a cycle) is corruption, and unbounded recursion exhausts the
+ * stack. */
+#define RR_DIR_MAX_DEPTH 128
 
 struct IsoFs {
     const uint8_t *img;
@@ -35,6 +47,12 @@ struct IsoFs {
     int           n, cap;
     int           rr;        /* SUSP SP entry seen (Rock Ridge present) */
     int           rr_skip;   /* SUSP skip byte, -1 until SP is found */
+    int           rr_dead;   /* CE budget exhausted: stop parsing RR */
+    uint64_t      ce_entries, ce_bytes;   /* CE budget consumed so far */
+    uint64_t     *dirs;      /* hash set of directory extents walked */
+    size_t        dir_cap, ndirs;
+    char        **paths;     /* hash set of installed paths (duplicates) */
+    size_t        path_cap, npaths;
 };
 
 typedef struct {
@@ -52,9 +70,10 @@ typedef struct {
     uint32_t mtime;
     /* SL */
     int      has_sl;
-    char     sl[1024];
+    char     sl[4096];       /* one ext4 symlink block */
     size_t   sl_len;
     int      sl_sep;         /* put '/' before the next component */
+    int      sl_overflow;    /* target did not fit (skip the record) */
 } RRInfo;
 
 /* little-endian u32 at p */
@@ -133,8 +152,11 @@ static void rr_name_add(RRInfo *rr, const char *s, size_t n) {
 }
 
 static void sl_add_raw(RRInfo *rr, const char *s, size_t n) {
-    if (n >= sizeof(rr->sl) - rr->sl_len)
+    if (n > sizeof(rr->sl) - 1 - rr->sl_len) {
+        /* A truncated target must not be installed as if it were whole. */
+        rr->sl_overflow = 1;
         n = sizeof(rr->sl) - 1 - rr->sl_len;
+    }
     if (!n) return;
     memcpy(rr->sl + rr->sl_len, s, n);
     rr->sl_len += n;
@@ -171,16 +193,21 @@ static void rr_parse_sua(IsoFs *fs, const uint8_t *p, size_t len, RRInfo *rr,
             fs->rr_skip = p[6] & 0x7F;     /* bit 7 is reserved/CE-ish */
         }
         /* The SP entry itself is parsed by rr_parse (which ignores it). */
-    } else if (fs->rr_skip > 0) {
+    } else if (fs->rr && fs->rr_skip > 0) {
         if ((size_t)fs->rr_skip >= len) return;
         p += fs->rr_skip;
         len -= (size_t)fs->rr_skip;
     }
+    /* Rock Ridge is in effect only when the image announced it with SP.
+     * Without SP the system-use area is opaque: honouring an NM in it would
+     * rename files of a plain ISO9660 image. */
+    if (!fs->rr) return;
     rr_parse(fs, p, len, rr, depth);
 }
 
 static void rr_parse(IsoFs *fs, const uint8_t *p, size_t len, RRInfo *rr,
                      int depth) {
+    if (fs->rr_dead) return;
     size_t pos = 0;
     while (pos + 4 <= len) {
         const uint8_t *q = p + pos;
@@ -270,8 +297,23 @@ static void rr_parse(IsoFs *fs, const uint8_t *p, size_t len, RRInfo *rr,
                 uint64_t clen = rd32(q + 20);
                 uint64_t coff = blk * ISO_SECT + off;
                 if (clen && clen <= RR_CE_MAX_LEN &&
-                    coff <= fs->sz && clen <= fs->sz - coff)
+                    coff <= fs->sz && clen <= fs->sz - coff) {
+                    if (fs->ce_entries >= RR_CE_MAX_ENTRIES ||
+                        clen > (uint64_t)RR_CE_MAX_BYTES - fs->ce_bytes) {
+                        /* The image is relying on CE recursion to make the
+                         * parser do exponential work.  Stop parsing Rock
+                         * Ridge for the rest of the image (base names are
+                         * still installed) instead of failing the open. */
+                        fs->rr_dead = 1;
+                        fprintf(stderr, "iso9660: Rock Ridge CE budget "
+                                "exhausted; using base names\n");
+                        return;
+                    }
+                    fs->ce_entries++;
+                    fs->ce_bytes += clen;
                     rr_parse(fs, fs->img + coff, (size_t)clen, rr, depth + 1);
+                    if (fs->rr_dead) return;
+                }
             }
         }
         /* SP/RR/ER/RE/CL/PL/PN/ZF: nothing the installer needs. */
@@ -279,35 +321,125 @@ static void rr_parse(IsoFs *fs, const uint8_t *p, size_t len, RRInfo *rr,
     }
 }
 
-/* Merge RR data found on a further multi-extent segment: only fields that
- * are present there override what the first segment carried. */
+/* Merge RR data found on a further multi-extent segment.  A continuation
+ * record may repeat metadata, but it must not change what the first segment
+ * established: the name, the POSIX type/mode and the symlink target belong
+ * to the first record (a continuation that renamed the file or turned it
+ * into a symlink was a way to smuggle a hostile entry into an install).
+ * Only a timestamp the first segment lacked is filled in. */
 static void rr_merge(RRInfo *dst, const RRInfo *src) {
-    if (src->has_nm) {
-        dst->has_nm = 1;
-        dst->name_len = src->name_len;
-        memcpy(dst->name, src->name, sizeof(dst->name));
-        dst->nm_cont = 0;
+    if (!dst->has_tf && src->has_tf) {
+        dst->has_tf = 1;
+        dst->mtime = src->mtime;
     }
-    if (src->has_px) {
-        dst->has_px = 1;
-        dst->mode = src->mode;
-        dst->uid = src->uid;
-        dst->gid = src->gid;
+}
+
+/* ── bookkeeping: visited directories, installed paths ──────── */
+
+/* Mark a directory extent as walked.  Returns 1 the first time, 0 if the
+ * extent was already reached (a cycle in a corrupt image) or the set could
+ * not grow.  The caller drops the branch in both cases. */
+static int dir_visit(IsoFs *fs, uint64_t extent) {
+    uint64_t key = extent + 1;            /* 0 marks an empty slot */
+    if (!fs->dirs) {
+        fs->dir_cap = 64;
+        fs->dirs = calloc(fs->dir_cap, sizeof(*fs->dirs));
+        if (!fs->dirs) { fs->dir_cap = 0; return 0; }
     }
-    if (src->has_tf) { dst->has_tf = 1; dst->mtime = src->mtime; }
-    if (src->has_sl) {
-        dst->has_sl = 1;
-        memcpy(dst->sl, src->sl, sizeof(dst->sl));
-        dst->sl_len = src->sl_len;
-        dst->sl_sep = 0;
+    if ((fs->ndirs + 1) * 4 >= fs->dir_cap * 3) {
+        size_t nc = fs->dir_cap * 2;
+        uint64_t *nd = calloc(nc, sizeof(*nd));
+        if (!nd) return 0;
+        for (size_t i = 0; i < fs->dir_cap; i++) {
+            if (!fs->dirs[i]) continue;
+            size_t j = (size_t)(fs->dirs[i] * 1099511628211ull) & (nc - 1);
+            while (nd[j]) j = (j + 1) & (nc - 1);
+            nd[j] = fs->dirs[i];
+        }
+        free(fs->dirs);
+        fs->dirs = nd;
+        fs->dir_cap = nc;
     }
+    size_t i = (size_t)(key * 1099511628211ull) & (fs->dir_cap - 1);
+    while (fs->dirs[i]) {
+        if (fs->dirs[i] == key) return 0;
+        i = (i + 1) & (fs->dir_cap - 1);
+    }
+    fs->dirs[i] = key;
+    fs->ndirs++;
+    return 1;
+}
+
+static uint64_t str_hash(const char *s) {
+    uint64_t h = 1469598103934665603ull;
+    while (*s) { h ^= (unsigned char)*s++; h *= 1099511628211ull; }
+    return h;
+}
+
+/* Record an installed path.  Returns 1 when new, 0 for a duplicate (the
+ * caller skips the record), -1 on allocation failure. */
+static int path_visit(IsoFs *fs, const char *path) {
+    if (!fs->paths) {
+        fs->path_cap = 64;
+        fs->paths = calloc(fs->path_cap, sizeof(*fs->paths));
+        if (!fs->paths) { fs->path_cap = 0; return -1; }
+    }
+    if ((fs->npaths + 1) * 4 >= fs->path_cap * 3) {
+        size_t nc = fs->path_cap * 2;
+        char **np = calloc(nc, sizeof(*np));
+        if (!np) return -1;
+        for (size_t i = 0; i < fs->path_cap; i++) {
+            if (!fs->paths[i]) continue;
+            size_t j = (size_t)str_hash(fs->paths[i]) & (nc - 1);
+            while (np[j]) j = (j + 1) & (nc - 1);
+            np[j] = fs->paths[i];
+        }
+        free(fs->paths);
+        fs->paths = np;
+        fs->path_cap = nc;
+    }
+    size_t i = (size_t)str_hash(path) & (fs->path_cap - 1);
+    while (fs->paths[i]) {
+        if (!strcmp(fs->paths[i], path)) return 0;
+        i = (i + 1) & (fs->path_cap - 1);
+    }
+    size_t n = strlen(path) + 1;
+    char *cp = malloc(n);
+    if (!cp) return -1;
+    memcpy(cp, path, n);
+    fs->paths[i] = cp;
+    fs->npaths++;
+    return 1;
 }
 
 /* ── entries ───────────────────────────────────────────────── */
 
+/* Returns 0 when the entry was added, 1 when it was deliberately skipped
+ * (duplicate name, empty/oversized symlink target), -1 on failure. */
 static int entry_add(IsoFs *fs, const char *path, uint64_t off,
                      uint64_t size, uint8_t is_dir, uint32_t iso_mtime,
                      const RRInfo *rr) {
+    if (rr) {
+        int is_link = rr->has_sl ||
+                      (rr->has_px && (rr->mode & 0xF000) == 0xA000);
+        /* An SL with no components, or a PX symlink without SL, would
+         * become a zero-length symlink inode (e2fsck rejects it).  Never
+         * install a broken link; skip the record. */
+        if (is_link && (rr->sl_len == 0 || rr->sl[0] == 0 || rr->sl_overflow)) {
+            fprintf(stderr, "iso9660: %s: symlink with %s target; record "
+                    "skipped\n", path,
+                    rr->sl_overflow ? "oversized" : "empty");
+            return 1;
+        }
+    }
+    int fresh = path_visit(fs, path);
+    if (fresh < 0) return -1;
+    if (!fresh) {
+        /* Two records with the same name in one directory: ext4 cannot hold
+         * both, so keep the first and warn. */
+        fprintf(stderr, "iso9660: duplicate name %s; record skipped\n", path);
+        return 1;
+    }
     if (fs->n == fs->cap) {
         int nc = fs->cap ? fs->cap * 2 : 64;
         IsoEntry *ne = realloc(fs->entries, (size_t)nc * sizeof(*ne));
@@ -351,14 +483,24 @@ typedef struct {
     uint64_t extent;       /* first extent sector */
     uint64_t size;         /* accumulated bytes */
     uint64_t seg_sectors;  /* sectors consumed so far */
+    uint32_t mtime;        /* base ISO date of the first segment */
     uint8_t  seen_multi;
     RRInfo   rr;
 } PendingMulti;
 
-/* Walk one directory extent; recursion depth bounded by the directory
- * chain.  `path` is the directory's own path (no trailing slash). */
+/* Install the segments collected for one multi-extent file and clear the
+ * pending state.  Returns entry_add()'s result. */
+static int pend_flush(IsoFs *fs, PendingMulti *p) {
+    p->seen_multi = 0;
+    return entry_add(fs, p->name, p->extent * ISO_SECT, p->size, 0,
+                     p->mtime, &p->rr);
+}
+
+/* Walk one directory extent.  `depth` bounds the recursion; directory
+ * extents already walked are refused by the caller, so a cyclic image ends
+ * at the cycle instead of recursing until the stack dies. */
 static int walk_dir(IsoFs *fs, uint64_t extent, uint64_t dsize,
-                    const char *path) {
+                    const char *path, int depth) {
     const uint8_t *img = fs->img;
     size_t sz = fs->sz;
     uint64_t doff = extent * ISO_SECT;
@@ -403,6 +545,16 @@ static int walk_dir(IsoFs *fs, uint64_t extent, uint64_t dsize,
             continue; /* "." and ".." (their SUA still carried SP/PX/TF) */
         }
 
+        /* The base identifier is used verbatim whenever there is no valid
+         * NM, so reject the same shapes a corrupt NM is rejected for: a
+         * separator would redirect the install, and a dot entry or an empty
+         * name would collide or install a zero-length name. */
+        if (strchr(name, '/') || !strcmp(name, ".") || !strcmp(name, "..")) {
+            fprintf(stderr, "iso9660: invalid ISO identifier; record skipped\n");
+            pos += len_dr;
+            continue;
+        }
+
         /* Prefer the Rock Ridge name; reject empty names and embedded
          * slashes (an NM never carries a path separator, and a corrupt one
          * must not be able to redirect the install). */
@@ -419,36 +571,65 @@ static int walk_dir(IsoFs *fs, uint64_t extent, uint64_t dsize,
         uint64_t sect = fext * ISO_SECT;
         uint64_t seg_sectors = (fsize + ISO_SECT - 1) / ISO_SECT;
 
-        if (sect >= sz || fsize > sz - sect) return -1;
-
         char full[512];
         if (!strcmp(path, "/")) snprintf(full, sizeof(full), "/%s", use);
         else snprintf(full, sizeof(full), "%s/%s", path, use);
 
+        if (sect >= sz || fsize > sz - sect) {
+            /* One record pointing outside the image (for instance a corrupt
+             * multi-extent continuation) must not fail the whole open; skip
+             * that file and keep walking. */
+            fprintf(stderr, "iso9660: %s: extent outside the image; record "
+                    "skipped\n", full);
+            pend.seen_multi = 0;
+            pos += len_dr;
+            continue;
+        }
+
         if (is_multi) {
-            /* multi-extent: first (or continuation) segment */
+            if (is_dir) {
+                fprintf(stderr, "iso9660: %s: multi-extent directory; record "
+                        "skipped\n", full);
+                pend.seen_multi = 0;
+                pos += len_dr;
+                continue;
+            }
             if (pend.seen_multi) {
                 /* continuation must match the pending identifier and
                  * directly follow the previous segment.  Compare the ISO
                  * identifier, not the RR name: continuation records are
                  * allowed to omit NM. */
-                if (strcmp(name, pend.base)) return -1;
-                if (fext != (pend.extent + pend.seg_sectors)) return -1;
-                pend.size += fsize;
-                pend.seg_sectors += seg_sectors;
-                rr_merge(&pend.rr, &rr);
-            } else {
-                if (is_dir) return -1; /* multi-extent dir not supported */
-                strncpy(pend.name, full, sizeof(pend.name) - 1);
-                pend.name[sizeof(pend.name) - 1] = 0;
-                strncpy(pend.base, name, sizeof(pend.base) - 1);
-                pend.base[sizeof(pend.base) - 1] = 0;
-                pend.extent = fext;
-                pend.size = fsize;
-                pend.seg_sectors = seg_sectors;
-                pend.seen_multi = 1;
-                pend.rr = rr;
+                if (strcmp(name, pend.base)) {
+                    /* A different file: the pending one ended without a
+                     * terminator, so keep what was accumulated and start a
+                     * new segment below. */
+                    if (pend_flush(fs, &pend) < 0) return -1;
+                } else if (fext != (pend.extent + pend.seg_sectors)) {
+                    /* Malformed continuation of the same file: drop it
+                     * instead of failing the open. */
+                    fprintf(stderr, "iso9660: %s: malformed multi-extent "
+                            "continuation; file skipped\n", pend.name);
+                    pend.seen_multi = 0;
+                    pos += len_dr;
+                    continue;
+                } else {
+                    pend.size += fsize;
+                    pend.seg_sectors += seg_sectors;
+                    rr_merge(&pend.rr, &rr);
+                    pos += len_dr;
+                    continue;
+                }
             }
+            strncpy(pend.name, full, sizeof(pend.name) - 1);
+            pend.name[sizeof(pend.name) - 1] = 0;
+            strncpy(pend.base, name, sizeof(pend.base) - 1);
+            pend.base[sizeof(pend.base) - 1] = 0;
+            pend.extent = fext;
+            pend.size = fsize;
+            pend.seg_sectors = seg_sectors;
+            pend.mtime = mtime;
+            pend.seen_multi = 1;
+            pend.rr = rr;
             pos += len_dr;
             continue;
         }
@@ -456,25 +637,52 @@ static int walk_dir(IsoFs *fs, uint64_t extent, uint64_t dsize,
         if (pend.seen_multi) {
             /* terminator record of a multi-extent file: same identifier,
              * no 0x80 flag, extent directly after the previous segment */
-            if (strcmp(name, pend.base)) return -1;
-            if (fext != (pend.extent + pend.seg_sectors)) return -1;
-            pend.size += fsize;
-            rr_merge(&pend.rr, &rr);
-            if (entry_add(fs, pend.name, pend.extent * ISO_SECT,
-                          pend.size, 0, mtime, &pend.rr)) return -1;
-            pend.seen_multi = 0;
-            pos += len_dr;
-            continue;
+            if (strcmp(name, pend.base)) {
+                /* The multi-extent file ended without a terminator (its
+                 * last record carried 0x80): keep the extents accumulated
+                 * so far instead of dropping the file. */
+                if (pend_flush(fs, &pend) < 0) return -1;
+            } else if (fext != (pend.extent + pend.seg_sectors)) {
+                fprintf(stderr, "iso9660: %s: malformed multi-extent "
+                        "terminator; file skipped\n", pend.name);
+                pend.seen_multi = 0;
+                pos += len_dr;
+                continue;
+            } else {
+                pend.size += fsize;
+                rr_merge(&pend.rr, &rr);
+                if (pend_flush(fs, &pend) < 0) return -1;
+                pos += len_dr;
+                continue;
+            }
         }
 
         if (is_dir) {
-            if (entry_add(fs, full, sect, fsize, 1, mtime, &rr)) return -1;
-            if (walk_dir(fs, fext, fsize, full)) return -1;
+            if (depth + 1 > RR_DIR_MAX_DEPTH) {
+                fprintf(stderr, "iso9660: %s: directory nesting too deep; "
+                        "record skipped\n", full);
+                pos += len_dr;
+                continue;
+            }
+            if (!dir_visit(fs, fext)) {
+                fprintf(stderr, "iso9660: %s: directory extent %llu already "
+                        "visited; record skipped\n", full,
+                        (unsigned long long)fext);
+                pos += len_dr;
+                continue;
+            }
+            int ar = entry_add(fs, full, sect, fsize, 1, mtime, &rr);
+            if (ar < 0) return -1;
+            if (ar == 0 && walk_dir(fs, fext, fsize, full, depth + 1))
+                return -1;
         } else {
-            if (entry_add(fs, full, sect, fsize, 0, mtime, &rr)) return -1;
+            if (entry_add(fs, full, sect, fsize, 0, mtime, &rr) < 0)
+                return -1;
         }
         pos += len_dr;
     }
+    /* A file whose last segment carried 0x80 and was never continued. */
+    if (pend.seen_multi && pend_flush(fs, &pend) < 0) return -1;
     return 0;
 }
 
@@ -494,7 +702,8 @@ IsoFs *iso9660_open(const uint8_t *img, size_t sz) {
     fs->sz = sz;
     fs->rr_skip = -1;
 
-    if (walk_dir(fs, root_ext, root_sz, "/")) {
+    dir_visit(fs, root_ext);          /* the root extent may not reappear */
+    if (walk_dir(fs, root_ext, root_sz, "/", 0)) {
         iso9660_close(fs);
         return NULL;
     }
@@ -511,6 +720,10 @@ int iso9660_get(const IsoFs *fs, int i, IsoEntry *out) {
 
 void iso9660_close(IsoFs *fs) {
     if (!fs) return;
+    if (fs->paths)
+        for (size_t i = 0; i < fs->path_cap; i++) free(fs->paths[i]);
+    free(fs->paths);
+    free(fs->dirs);
     free(fs->entries);
     free(fs);
 }

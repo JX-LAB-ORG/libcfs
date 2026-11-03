@@ -19,7 +19,7 @@ typedef struct {
     uint32_t uid, gid;
     uint32_t mtime;
     uint8_t  is_symlink;
-    char     link[512];    /* symlink target; "" otherwise */
+    char     link[4096];   /* symlink target; "" otherwise (one ext4 block) */
 } E2Entry;
 
 /* Walk the filesystem image read-only.  For regular files `data` points
