@@ -28,7 +28,6 @@ static void usage(const char *prog) {    FILE *f = usage_fp ? usage_fp : stderr;
         "  mount  <cfs>        [mount_pt]   Mount .cfs and spawn shell\n"
         "  pack   <dir>        <out.cfs>    Pack directory into .cfs [--raw]\n"
         "  unpack <cfs>        <path> <out> Extract one file from .cfs\n"
-        "  write  <cfs>        <path> <src> Write local file into .cfs\n"
         "  mkfs   <type> <size> <cfs> [-p <n>] [-g] [--disk ssd|hdd|usb|sd]\n"
         "  disktype <cfs> [ssd|hdd|usb|sd]  Query/declare the drive identity\n"
         "  install <iso> <size> <cfs> [-p <n>] [-g]\n"
@@ -375,46 +374,13 @@ int main(int argc, char *argv[]) {
         return 0;
     }
 
-    if (!strcmp(cmd, "write")) {
-        /* cfs-tool write <cfs> <path> <source_file>  — write local file into CFS */
-        if (argc < 5) { usage(argv[0]); return 1; }
-        /* Only a missing file justifies cfs_create(): it opens with O_TRUNC,
-         * so treating any open failure as "create it" silently destroyed a
-         * container that existed but could not be opened (bad format, lock,
-         * permissions, corrupt superblock). */
-        struct stat sb;
-        int exists = stat(argv[2], &sb) == 0;
-        if (!exists && errno != ENOENT) { perror(argv[2]); return 1; }
-        errno = 0;
-        CFS *c = cfs_open(argv[2], CFS_RDWR);
-        if (!c) {
-            int open_errno = errno;
-            if (exists) {
-                /* cfs_open() does not set errno on every rejection path, so
-                 * only name the error when it did. */
-                fprintf(stderr, "%s: cannot open existing container%s%s (refusing to truncate it)\n",
-                        argv[2], open_errno ? ": " : "",
-                        open_errno ? strerror(open_errno) : "");
-                return 1;
-            }
-            c = cfs_create(argv[2]);
-            if (!c) { fprintf(stderr, "%s: can't create: %s\n", argv[2], strerror(errno)); return 1; }
-        }
-        /* Read source file */
-        FILE *sf = fopen(argv[4], "rb");
-        if (!sf) { perror(argv[4]); cfs_close(c); return 1; }
-        fseek(sf, 0, SEEK_END); size_t sz = (size_t)ftell(sf); rewind(sf);
-        uint8_t *buf = malloc(sz);
-        if (!buf) { fclose(sf); cfs_close(c); return 1; }
-        fread(buf, 1, sz, sf); fclose(sf);
-
-        int rc = cfs_write(c, cpath(argv[3]), buf, sz);
-        free(buf);
-        cfs_close(c);
-        if (rc) { fprintf(stderr, "write failed: %d\n", rc); return 1; }
-        printf("Wrote %s (%zu bytes) → %s\n", argv[4], sz, argv[2]);
-        return 0;
-    }
+    /* There is deliberately no generic `write` subcommand.  A container is a
+     * disk: its contents come from mkfs/install/pack or through the mount,
+     * and `write <cfs> <path> <src>` was a second, unverified way in that
+     * bypassed the block layer (it called cfs_write directly, so a write to
+     * @block there produced a file-shaped entry the device could not read).
+     * Flash is the one medium that needs a raw byte-level writer, and it has
+     * its own `flash write` with erase/program rules. */
 
     if (!strcmp(cmd, "unpack")) {
         if (argc < 5) { usage(argv[0]); return 1; }

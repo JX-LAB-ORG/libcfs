@@ -193,7 +193,6 @@ path the process resolves is real by the time the kernel sees it.
 | Command | Purpose |
 |---|---|
 | `pack <dir> <cfs> [--raw]` | pack a directory into a container |
-| `write <cfs> <path> <src>` | write one file |
 | `unpack <cfs> <path> <out>` | extract one file |
 | `ls` / `cat` / `stat` / `mkdir` / `rm` / `mv` / `symlink` / `trunc` | ordinary file operations |
 | `mkfs <type> <size> <cfs> [-p n] [-g] [--disk ssd\|hdd\|usb\|sd]` | format |

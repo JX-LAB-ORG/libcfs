@@ -56,7 +56,6 @@ fsck, tools that expect a block device).
 ./cfs-tool ls out.cfs sub/dir               # list a directory
 ./cfs-tool cat out.cfs notes.md             # write a file to stdout
 ./cfs-tool stat out.cfs notes.md            # size, mtime, mode, block count
-./cfs-tool write out.cfs notes.md notes.md  # copy one host file in
 ./cfs-tool unpack out.cfs notes.md out.md   # copy one file out
 ./cfs-tool mkdir out.cfs drafts
 ./cfs-tool mv out.cfs a.txt b.txt
@@ -277,8 +276,8 @@ What to expect, and what not to:
   `test -L`) or `cfs-tool stat`.
 - **Shell redirection is not captured.** In `echo hi > /tmp/mnt/x`, bash's
   `dup2` of a virtual fd only updates the hook's private table; a child
-  process writes to its real stdout. Write through the library, FUSE,
-  `cfs-tool write`, or `test/preload_probe.c`.
+  process writes to its real stdout. Write through the library, FUSE, or
+  `test/preload_probe.c`.
 - **One writer per container.** see section 7.
 - **Membership follows the environment.** The process that mounts the file
   sets `CFS_MOUNT_TREE`; children that inherit it are inside the tree and
@@ -326,7 +325,7 @@ is the cross-check that needs the library.
 Physical quota, for a container that must not grow past a host limit:
 
 ```sh
-CFS_MAX_PHYSICAL=$((100*1024*1024)) ./cfs-tool write out.cfs big.bin big.bin
+CFS_MAX_PHYSICAL=$((100*1024*1024)) ./cfs-tool pack /tmp/bigdir out.cfs
 ```
 
 Data blocks are refused past it (`CFS_ENOSPC`); the superblock and inode
