@@ -233,6 +233,13 @@ int     cfs_mkfs_exfat_at(CFS *cfs, uint64_t base_off, uint64_t size);
 int     cfs_mkfs_swap(CFS *cfs, uint64_t disk_sz);
 int     cfs_mkfs_swap_at(CFS *cfs, uint64_t base_off, uint64_t size);
 
+/* ─── FAT32 reader/writer ──────────────────────────────────────
+ * The formatter above creates an empty volume; cfs_fat.h drives one:
+ * BPB parsing, directory/LFN listing, files, directories, allocation and
+ * deletion on the range (base, size).  Included next to the formatter it
+ * complements, so a caller that can make a FAT volume can also fill it. */
+#include "cfs_fat.h"
+
 /* ─── Stats ────────────────────────────────────────────────── */
 typedef struct {
     uint64_t total_orig_size;

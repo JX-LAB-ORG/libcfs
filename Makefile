@@ -10,7 +10,7 @@ ARCHFLAGS ?= -march=x86-64-v2
 endif
 CFLAGS = -std=gnu11 -fPIC -Wall -O3 $(ARCHFLAGS) -I. -I..
 
-OBJS = cfs.o cfs_flash.o cfs_part.o cfs_dedup.o cfs_verify.o cfs_mkfs_ext4.o cfs_mkfs_fat32.o cfs_mkfs_exfat.o cfs_ext4_install.o cfs_iso9660.o
+OBJS = cfs.o cfs_flash.o cfs_part.o cfs_dedup.o cfs_verify.o cfs_mkfs_ext4.o cfs_mkfs_fat32.o cfs_fat.o cfs_mkfs_exfat.o cfs_ext4_install.o cfs_iso9660.o
 CPENC = ../libcpool/cpenc.o ../libcpool/bwt.o
 
 # cfs_preload.so is what `cfs-tool mount` and the documented file-hook path
@@ -45,6 +45,10 @@ cfs_verify.o: cfs_verify.c cfs.h cfs_format.h cfs_dedup.h ../libcpool/cpenc.h
 
 cfs_mkfs_fat32.o: cfs_mkfs_fat32.c cfs.h
 	cc $(CFLAGS) -c cfs_mkfs_fat32.c -o cfs_mkfs_fat32.o
+
+# FAT32 reader/writer: BPB parse, directory/LFN, files, allocation.
+cfs_fat.o: cfs_fat.c cfs_fat.h cfs.h
+	cc $(CFLAGS) -c cfs_fat.c -o cfs_fat.o
 
 cfs_mkfs_exfat.o: cfs_mkfs_exfat.c cfs.h
 	cc $(CFLAGS) -c cfs_mkfs_exfat.c -o cfs_mkfs_exfat.o
@@ -139,6 +143,9 @@ test: $(OBJS) $(CPENC) test/iso_mk.o test/ext2_read.o test/cfs_part_fix_test tes
 	./test/cfs_part_test
 	@echo "=== cfs_part_fix_test ==="
 	./test/cfs_part_fix_test
+	@echo "=== cfs_fat_test ==="
+	cc $(CFLAGS) test/cfs_fat_test.c cfs.o cfs_flash.o cfs_dedup.o cfs_mkfs_fat32.o cfs_fat.o ../libcpool/cpenc.o ../libcpool/bwt.o -lm -o test/cfs_fat_test
+	./test/cfs_fat_test
 	@echo "=== cfs_install_test ==="
 	cc $(CFLAGS) test/cfs_install_test.c cfs.o cfs_flash.o cfs_part.o cfs_dedup.o cfs_mkfs_ext4.o cfs_ext4_install.o cfs_iso9660.o test/iso_mk.o test/ext2_read.o ../libcpool/cpenc.o ../libcpool/bwt.o -lm -o test/cfs_install_test
 	./test/cfs_install_test
@@ -254,7 +261,7 @@ clean:
 	rm -f $(OBJS) cfs_seal.o cfs_preload.o cfs_preload.so cfs-tool cfs_block_hook.so cfs-fuse
 	rm -f test/iso_mk.o test/ext2_read.o test/vblk_probe test/iso_gen
 	rm -f test/cfs_regress_test test/cfs_fixA_test test/cfs_crash_test test/cfs_part_fix_test test/cfs_test test/cfs_rw_test test/cfs_dir_test test/cfs_new_test test/cfs_compact_test test/cfs_block_test test/cfs_block_trace_test test/cfs_part_test test/cfs_stress_test test/vblk_probe
-	rm -f test/cfs_iso_rr_test test/cfs_install_test test/cfs_el_torito_test
+	rm -f test/cfs_iso_rr_test test/cfs_install_test test/cfs_el_torito_test test/cfs_fat_test
 	rm -f test/cfs_flash_test
 	rm -f test/cfs_dedup_test test/cfs_dedup_write_test test/cfs_dedup_writepath_test test/cfs_dedup_codec_test
 	rm -f test/cfs_seal_test
