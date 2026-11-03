@@ -452,11 +452,11 @@ static int dir_grow(InstCtx *x, uint32_t ino, uint32_t *new_block) {
 static int dir_add(InstCtx *x, uint32_t dir_ino, const char *name,
                    uint32_t child_ino, uint8_t ft) {
     Ext4Inode in;
-    if (read_inode(x, dir_ino, &in)) { fprintf(stderr, "DBG: diradd rino\n"); return -1; }
+    if (read_inode(x, dir_ino, &in)) { fprintf(stderr, "install: diradd rino\n"); return -1; }
     uint16_t entries = (uint16_t)(in.i_block[0] >> 16);
-    if (entries == 0 || in.i_size_lo == 0) { fprintf(stderr, "DBG: diradd empty ent=%u sz=%u\n", entries, in.i_size_lo); return -1; }
+    if (entries == 0 || in.i_size_lo == 0) { fprintf(stderr, "install: diradd empty ent=%u sz=%u\n", entries, in.i_size_lo); return -1; }
     uint32_t nblk = in.i_size_lo / BS;
-    if (nblk > 4) { fprintf(stderr, "DBG: diradd nblk>4\n"); return -1; }
+    if (nblk > 4) { fprintf(stderr, "install: diradd nblk>4\n"); return -1; }
 
     size_t nl = strlen(name);
     if (nl > 255) return -1;
@@ -475,14 +475,14 @@ static int dir_add(InstCtx *x, uint32_t dir_ino, const char *name,
                 break;
             }
         }
-        if (!found) { fprintf(stderr, "DBG: diradd noext\n"); return -1; }
-        if (pr(x, (uint64_t)phys * BS, blk, BS)) { fprintf(stderr, "DBG: diradd prblk\n"); return -1; }
+        if (!found) { fprintf(stderr, "install: diradd noext\n"); return -1; }
+        if (pr(x, (uint64_t)phys * BS, blk, BS)) { fprintf(stderr, "install: diradd prblk\n"); return -1; }
 
         /* walk to the last entry (its rec_len extends to block end) */
         uint32_t pos = 0, last_pos = 0, last_need = 0;
         while (pos < BS) {
             Ext4DirEntry *de = (Ext4DirEntry *)(blk + pos);
-            if (de->rec_len == 0) { fprintf(stderr, "DBG: diradd rec0 pos=%u\n", pos); return -1; }
+            if (de->rec_len == 0) { fprintf(stderr, "install: diradd rec0 pos=%u\n", pos); return -1; }
             uint32_t rl = de->rec_len;
             last_pos = pos;
             last_need = (8u + de->name_len + 3u) & ~3u;
@@ -672,21 +672,47 @@ int cfs_mkfs_ext4_install(CFS *c, uint64_t base_off, uint64_t size,
                           const uint8_t *iso_img, size_t iso_sz) {
     if (!c || !iso_img || iso_sz < 17 * 2048) return -1;
     IsoFs *fs = iso9660_open(iso_img, iso_sz);
-    if (!fs) { fprintf(stderr, "DBG: iso9660_open\n"); return -1; }
+    if (!fs) { fprintf(stderr, "install: iso9660_open\n"); return -1; }
     int n = iso9660_nfiles(fs);
 
     /* The ISO's own volume date, not the clock: installing the same ISO must
      * produce the same bytes (the superblock, the root inode and the
      * filesystem UUID all derive from it). */
     if (cfs_mkfs_ext4_at_time(c, base_off, size, iso9660_volume_time(fs))) {
-        fprintf(stderr, "DBG: mkfs\n"); iso9660_close(fs); return -1;
+        fprintf(stderr, "install: mkfs\n"); iso9660_close(fs); return -1;
     }
 
     InstCtx x = {0};
     if (ctx_init(&x, c, base_off)) {
-        fprintf(stderr, "DBG: ctx_init\n");
+        fprintf(stderr, "install: ctx_init\n");
         free(x.bmp); free(x.ibmp); free(x.itab); free(x.bbm); free(x.ibm);
         iso9660_close(fs); return -1;
+    }
+
+    /* The root directory is created by mkfs, not by the entry loop, so its
+     * mode and date came from the formatter (0755, mkfs time) instead of the
+     * ISO.  Give it the volume's own values: an independent extraction
+     * (xorriso) then matches the installed tree entry for entry, root
+     * included. */
+    {
+        uint16_t rmode = 0;
+        uint32_t rtime = 0, ruid = 0, rgid = 0;
+        Ext4Inode ri;
+        if (iso9660_root_meta(fs, &rmode, &rtime, &ruid, &rgid) == 0 &&
+            read_inode(&x, 2, &ri) == 0) {
+            ri.i_mode = (uint16_t)(0040000 | (rmode & 07777));
+            ri.i_uid_lo = (uint16_t)ruid;
+            ri.i_uid_high = (uint16_t)(ruid >> 16);
+            ri.i_gid_lo = (uint16_t)rgid;
+            ri.i_gid_high = (uint16_t)(rgid >> 16);
+            if (rtime) {
+                ri.i_atime = ri.i_ctime = ri.i_mtime = rtime;
+                ri.i_crtime = rtime;
+            }
+            if (write_inode(&x, 2, &ri) != 0) {
+                fprintf(stderr, "install: root inode\n");
+            }
+        }
     }
 
     int rc = 0;
@@ -695,11 +721,11 @@ int cfs_mkfs_ext4_install(CFS *c, uint64_t base_off, uint64_t size,
         if (iso9660_get(fs, i, &e)) { fprintf(stderr, "install: reading ISO entry %d failed\n", i); rc = -1; break; }
         char child[256];
         int pino = parent_ino(&x, e.path, child, sizeof(child));
-        if (pino < 0) { fprintf(stderr, "DBG: parent_ino %s\n", e.path); rc = -1; break; }
+        if (pino < 0) { fprintf(stderr, "install: parent_ino %s\n", e.path); rc = -1; break; }
 if (e.is_dir) {
             uint32_t ino = alloc_inode(&x);
             uint32_t blk;
-            if (!ino || !alloc_blocks(&x, 1, &blk)) { fprintf(stderr, "DBG: alloc dir\n"); rc = -1; break; }
+            if (!ino || !alloc_blocks(&x, 1, &blk)) { fprintf(stderr, "install: alloc dir\n"); rc = -1; break; }
             uint8_t dblk[BS]; memset(dblk, 0, sizeof(dblk));
             Ext4DirEntry *d1 = (Ext4DirEntry *)dblk;
             d1->inode = ino; d1->rec_len = 12; d1->name_len = 1;
@@ -712,7 +738,7 @@ if (e.is_dir) {
             Ext4Inode in;
             make_inode(&in, entry_mode(&e), e.uid, e.gid, BS, 1, blk, 2, e.mtime);
             if (write_inode(&x, ino, &in)) { rc = -1; break; }
-            if (dir_add(&x, (uint32_t)pino, child, ino, 2)) { fprintf(stderr, "DBG: diradd dir\n"); rc = -1; break; }
+            if (dir_add(&x, (uint32_t)pino, child, ino, 2)) { fprintf(stderr, "install: diradd dir\n"); rc = -1; break; }
             /* dir_add() already raises the parent's link count for a new
              * subdirectory; doing it here too counted every subdirectory
              * twice (a directory with five children ended up with twelve
@@ -724,7 +750,7 @@ if (e.is_dir) {
              * with a normal single-extent inode. */
             size_t tlen = strlen(e.symlink);
             uint32_t ino = alloc_inode(&x);
-            if (!ino) { fprintf(stderr, "DBG: alloc symlink\n"); rc = -1; break; }
+            if (!ino) { fprintf(stderr, "install: alloc symlink\n"); rc = -1; break; }
             Ext4Inode in;
             if (tlen <= 60) {
                 make_inode_ext(&in, entry_mode(&e), e.uid, e.gid,
@@ -735,16 +761,16 @@ if (e.is_dir) {
                 if (tlen) memcpy(in.i_block, e.symlink, tlen);
             } else {
                 uint32_t blk;
-                if (!alloc_blocks(&x, 1, &blk)) { fprintf(stderr, "DBG: alloc symlink blk\n"); rc = -1; break; }
+                if (!alloc_blocks(&x, 1, &blk)) { fprintf(stderr, "install: alloc symlink blk\n"); rc = -1; break; }
                 if (pw(&x, (uint64_t)blk * BS, e.symlink, tlen)) {
-                    fprintf(stderr, "DBG: pw symlink\n"); rc = -1; break;
+                    fprintf(stderr, "install: pw symlink\n"); rc = -1; break;
                 }
                 make_inode(&in, entry_mode(&e), e.uid, e.gid, (uint32_t)tlen,
                            1, blk, 1, e.mtime);
             }
-            if (write_inode(&x, ino, &in)) { fprintf(stderr, "DBG: wino symlink\n"); rc = -1; break; }
+            if (write_inode(&x, ino, &in)) { fprintf(stderr, "install: wino symlink\n"); rc = -1; break; }
             if (dir_add(&x, (uint32_t)pino, child, ino, EXT4_FT_SYMLINK)) {
-                fprintf(stderr, "DBG: diradd symlink\n"); rc = -1; break;
+                fprintf(stderr, "install: diradd symlink\n"); rc = -1; break;
             }
             if (reg_ent(&x, e.path, ino, 0)) { rc = -1; break; }
         } else {
@@ -777,25 +803,25 @@ if (e.is_dir) {
                     size_t bytes = (size_t)rlen[r] * BS;
                     if (done + bytes > e.size) bytes = e.size - done;
                     if (pw_big(&x, (uint64_t)rblk[r] * BS, iso_img + e.offset + done, bytes)) {
-                        fprintf(stderr, "DBG: pw_big\n"); rc = -1; break;
+                        fprintf(stderr, "install: pw_big\n"); rc = -1; break;
                     }
                     done += bytes;
                 }
                 if (rc) break;
             } else if (e.size) {
-                if (pw(&x, (uint64_t)first * BS, iso_img + e.offset, e.size)) { fprintf(stderr, "DBG: pw small\n"); rc = -1; break; }
+                if (pw(&x, (uint64_t)first * BS, iso_img + e.offset, e.size)) { fprintf(stderr, "install: pw small\n"); rc = -1; break; }
             }
             Ext4Inode in;
             make_inode_ext(&in, entry_mode(&e), e.uid, e.gid, (uint32_t)e.size,
                            nblk, rblk, rlen, (int)nr, 1, e.mtime);
-            if (write_inode(&x, ino, &in)) { fprintf(stderr, "DBG: wino\n"); rc = -1; break; }
-            if (dir_add(&x, (uint32_t)pino, child, ino, 1)) { fprintf(stderr, "DBG: diradd file\n"); rc = -1; break; }
+            if (write_inode(&x, ino, &in)) { fprintf(stderr, "install: wino\n"); rc = -1; break; }
+            if (dir_add(&x, (uint32_t)pino, child, ino, 1)) { fprintf(stderr, "install: diradd file\n"); rc = -1; break; }
             if (reg_ent(&x, e.path, ino, 0)) { fprintf(stderr, "install: entry table full at %s\n", e.path); rc = -1; break; }
         }
     }
 
     if (rc == 0) rc = ctx_finish(&x);
-    if (rc) fprintf(stderr, "DBG: loop/finish rc=%d (n=%d)\n", rc, n);
+    if (rc) fprintf(stderr, "install: loop/finish rc=%d (n=%d)\n", rc, n);
     free(x.bbm); free(x.ibm); free(x.ents); free(x.dirty); free(x.wbuf);
     free(x.bmp); free(x.ibmp); free(x.itab);
     iso9660_close(fs);

@@ -44,4 +44,10 @@ void  iso9660_close(IsoFs *fs);
  * descriptor; 0 if absent or unparsable.  Stable for a given image. */
 uint32_t iso9660_volume_time(const IsoFs *fs);
 
+/* The root directory's own Rock Ridge metadata (mode bits, mtime, uid, gid),
+ * so an installer can give the installed root the ISO's values instead of
+ * the formatter's defaults.  Returns -1 when the image has no Rock Ridge. */
+int iso9660_root_meta(const IsoFs *fs, uint16_t *mode, uint32_t *mtime,
+                      uint32_t *uid, uint32_t *gid);
+
 #endif

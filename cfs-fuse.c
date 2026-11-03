@@ -166,6 +166,14 @@ static int cfs_fuse_unlink(const char *path) {
     return 0;
 }
 
+/* A directory is an ordinary path here, and cfs_unlink() already refuses a
+ * non-empty one; without this entry libfuse answers rmdir with ENOSYS and
+ * `rm -rf` stops at the first directory even though the CLI and the preload
+ * hook delete empty directories fine. */
+static int cfs_fuse_rmdir(const char *path) {
+    return cfs_fuse_unlink(path);
+}
+
 static int cfs_fuse_rename(const char *from, const char *to, unsigned int flags) {
     if (flags) return -EINVAL;
     const char *f = (*from == '/') ? from + 1 : from;
@@ -230,6 +238,7 @@ static const struct fuse_operations cfs_ops = {
     .create   = cfs_fuse_create,
     .mkdir    = cfs_fuse_mkdir,
     .unlink   = cfs_fuse_unlink,
+    .rmdir    = cfs_fuse_rmdir,
     .rename   = cfs_fuse_rename,
     .truncate = cfs_fuse_truncate,
     .symlink  = cfs_fuse_symlink,

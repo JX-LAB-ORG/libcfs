@@ -53,6 +53,11 @@ struct IsoFs {
     size_t        dir_cap, ndirs;
     char        **paths;     /* hash set of installed paths (duplicates) */
     size_t        path_cap, npaths;
+    /* The root directory's own Rock Ridge metadata (only its "." record
+     * carries it; the walker skips that record as an entry). */
+    int           has_root_meta;
+    uint16_t      root_mode;
+    uint32_t      root_mtime, root_uid, root_gid;
 };
 
 typedef struct {
@@ -550,6 +555,16 @@ static int walk_dir(IsoFs *fs, uint64_t extent, uint64_t dsize,
         name[nl] = 0;
         strip_version(name, nl);
         if (name[0] == 0 || (nl == 1 && name[0] == 1)) {
+            /* The root's "." record carries the directory's own PX/TF; the
+             * installer needs it to give the installed root the ISO's mode
+             * and date instead of mkfs's defaults. */
+            if (name[0] == 0 && path[0] == '/' && path[1] == 0) {
+                fs->has_root_meta = 1;
+                fs->root_mode  = rr.has_px ? (uint16_t)(rr.mode & 07777) : 0755;
+                fs->root_uid   = rr.uid;
+                fs->root_gid   = rr.gid;
+                fs->root_mtime = rr.has_tf ? rr.mtime : 0;
+            }
             pos += len_dr;
             continue; /* "." and ".." (their SUA still carried SP/PX/TF) */
         }
@@ -720,6 +735,16 @@ IsoFs *iso9660_open(const uint8_t *img, size_t sz) {
 }
 
 int iso9660_nfiles(const IsoFs *fs) { return fs->n; }
+
+int iso9660_root_meta(const IsoFs *fs, uint16_t *mode, uint32_t *mtime,
+                      uint32_t *uid, uint32_t *gid) {
+    if (!fs || !fs->has_root_meta) return -1;
+    if (mode)  *mode  = fs->root_mode;
+    if (mtime) *mtime = fs->root_mtime;
+    if (uid)   *uid   = fs->root_uid;
+    if (gid)   *gid   = fs->root_gid;
+    return 0;
+}
 
 int iso9660_get(const IsoFs *fs, int i, IsoEntry *out) {
     if (!fs || i < 0 || i >= fs->n) return -1;

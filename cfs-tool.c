@@ -330,7 +330,8 @@ static uint64_t live_min_disk(int has_persist) {
  * table always got one partition from 1MiB to the end, and with -g that
  * partition covered the backup GPT.  Partition 1 keeps the old geometry
  * exactly; partition n only exists if n partitions were asked for. */
-static int create_partitions(CFS *c, int kind, int n, uint64_t disk_sz, CfsPartition *sel) {
+static int create_partitions(CFS *c, int kind, int n, uint64_t disk_sz,
+                             uint8_t mbr_type, CfsPartition *sel) {
     if (n < 1) return -1;
     if (cfs_part_label(c, kind) != 0) return -1;
 
@@ -354,8 +355,11 @@ static int create_partitions(CFS *c, int kind, int n, uint64_t disk_sz, CfsParti
     for (int i = 0; i < n; i++) {
         uint64_t s = first + (uint64_t)i * slice;
         uint64_t cnt = (i == n - 1) ? (last - s + 1) : slice;
+        /* The partition says what will live on it.  Typing a FAT32 image
+         * "Linux" is what made a correctly formatted ESP invisible to UEFI
+         * and a FAT SD card invisible to udev. */
         int rc = cfs_part_add(c, s * MBR_SECTOR_SIZE, cnt * MBR_SECTOR_SIZE,
-                              MBR_TYPE_LINUX, NULL, 0);
+                              mbr_type, NULL, 0);
         if (rc < 0) return rc;
     }
     return cfs_part_get(c, n, sel);
@@ -755,8 +759,12 @@ int main(int argc, char *argv[]) {
         cfs_block_resize(c, disk_sz);
         if (part_req) {
             int kind = gpt ? CFS_PART_GPT : CFS_PART_MBR;
+            uint8_t ptype = MBR_TYPE_LINUX;
+            if (is_fat32)      ptype = MBR_TYPE_FAT32;
+            else if (is_exfat) ptype = MBR_TYPE_NTFS;   /* 0x07 = HPFS/NTFS/exFAT */
+            else if (!is_ext4) ptype = MBR_TYPE_SWAP;
             CfsPartition p;
-            int ar = create_partitions(c, kind, part, disk_sz, &p);
+            int ar = create_partitions(c, kind, part, disk_sz, ptype, &p);
             if (ar != 0) {
                 fprintf(stderr, "mkfs: partition setup failed (%d)\n", ar);
                 cfs_close(c); unlink(out); return 1;
@@ -942,7 +950,7 @@ int main(int argc, char *argv[]) {
         } else if (part_req) {
             int kind = gpt ? CFS_PART_GPT : CFS_PART_MBR;
             CfsPartition p;
-            int ar = create_partitions(c, kind, part, disk_sz, &p);
+            int ar = create_partitions(c, kind, part, disk_sz, MBR_TYPE_LINUX, &p);
             if (ar != 0) {
                 fprintf(stderr, "install: partition setup failed (%d)\n", ar);
                 cfs_close(c); unlink(tmpout); free(tmpout); free(iso); return 1;
