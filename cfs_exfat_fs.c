@@ -72,6 +72,13 @@ struct CfsExfatFile {
     int         no_fat_chain;
     int         writable;
     int         dirty;
+    /* Parent directory of this file's entry, for a set that straddles a
+     * cluster boundary on update. */
+    uint32_t    pfirst;
+    uint64_t    plen;
+    int         pis_root;
+    int         pnofat;
+    int         has_parent;
     CfsExfatFile *next;
 };
 
@@ -523,6 +530,27 @@ static int chain_load(CfsExfat *f, uint32_t first, int no_fat_chain,
     return 0;
 }
 
+/* Load a file's chain.  A foreign implementation may leave a preallocated
+ * tail (more clusters than DataLength needs) on a FAT-chained file; that is
+ * legal, so n >= expected is accepted and the tail stays allocated.  A
+ * contiguous (NoFatChain) stream has no explicit chain length — its length
+ * is exactly the rounded DataLength — so it stays exact. */
+static int file_chain_load(CfsExfat *f, uint32_t first, int nofat,
+                           uint64_t data_len, uint32_t **out, uint32_t *n) {
+    if (chain_load(f, first, nofat, data_len, nofat ? 1 : 0, 1, out, n) != 0)
+        return -1;
+    uint64_t expected = data_len / f->cluster_size +
+                        (data_len % f->cluster_size ? 1 : 0);
+    if (*n < expected) {
+        free(*out);
+        *out = NULL;
+        *n = 0;
+        errno = EIO;
+        return -1;
+    }
+    return 0;
+}
+
 /* Find a run of `want` free bitmap bits, starting at next_free and wrapping.
  * Returns 1 with *first set, 0 when no run exists. */
 static int bmp_find_run(CfsExfat *f, uint32_t want, uint32_t *first) {
@@ -763,6 +791,10 @@ typedef struct {
     int      n_units;
     char     name[768];
     uint64_t mtime;
+    /* Set when resolve_path synthesised this entry for a path that ended in
+     * "." or ".." (or was "/"): the node is real, but there is no primary
+     * entry on disk to delete. */
+    uint8_t  synthetic;
 } ExEnt;
 
 /* Decode and verify one entry set.  Returns 0 only when the checksum, the
@@ -825,6 +857,14 @@ typedef struct {
     uint64_t self_ent_off;   /* absolute offset of this dir's own 0x85 entry */
     int      is_root;
     int      no_fat_chain;
+    /* The directory containing this one, when the path walk knows it.  An
+     * entry set may straddle a cluster boundary, and rewriting this
+     * directory's own entry then needs the parent's chain to address it. */
+    uint32_t pfirst;
+    uint64_t plen;
+    int      pis_root;
+    int      pnofat;
+    int      has_parent;
 } ExDir;
 
 typedef struct {
@@ -833,6 +873,11 @@ typedef struct {
     uint64_t ent_off;
     int      is_root;
     int      no_fat_chain;
+    uint32_t pfirst;         /* parent of this node, same caveat as ExDir */
+    uint64_t plen;
+    int      pis_root;
+    int      pnofat;
+    int      has_parent;
 } ExNode;
 
 static int dir_open_node(CfsExfat *f, const ExNode *n, ExDir *d) {
@@ -841,6 +886,11 @@ static int dir_open_node(CfsExfat *f, const ExNode *n, ExDir *d) {
     d->self_ent_off = n->ent_off;
     d->is_root = n->is_root;
     d->no_fat_chain = n->no_fat_chain;
+    d->pfirst = n->pfirst;
+    d->plen = n->plen;
+    d->pis_root = n->pis_root;
+    d->pnofat = n->pnofat;
+    d->has_parent = n->has_parent;
     uint32_t *cl = NULL, ncl = 0;
     if (n->is_root) {
         if (chain_load(f, n->first, 0, 0, 0, 1, &cl, &ncl) != 0) return -1;
@@ -880,9 +930,15 @@ static void dir_close(ExDir *d) {
 }
 
 /* ── FAT/timestamp forward declarations used by directory writes ── */
-static int ent_update_stream(CfsExfat *f, uint64_t ent_off, uint32_t first,
+/* Rewrite the stream fields of an entry set.  `parent` (when not NULL) is
+ * the directory that contains the set; it lets a set that straddles a
+ * cluster boundary be addressed through the parent's chain. */
+static int ent_update_stream(CfsExfat *f, const ExDir *parent,
+                             uint64_t ent_off, uint32_t first,
                              uint64_t data_len, uint64_t vdl, int nofat,
                              int touch_mtime);
+static int parent_dir_of(CfsExfat *f, const ExDir *d, ExDir *out);
+static uint64_t dir_slot_off(const CfsExfat *f, const ExDir *d, uint32_t slot);
 
 /* Write the 32-byte end marker at `slot`, growing the directory when the
  * slot is exactly at the current end. */
@@ -914,40 +970,44 @@ static int dir_marker_after(CfsExfat *f, ExDir *d, uint32_t slot) {
                           (uint64_t)slot * EXFAT_ENTRY_SIZE, z, sizeof z);
 }
 
-/* Find a run of `need` consecutive free slots in one cluster. */
+/* Find a run of `need` consecutive free slots.  The run may cross cluster
+ * boundaries: exFAT permits a set to span clusters, and a 255-unit name
+ * needs more slots than a 512-byte cluster holds. */
 static int dir_alloc_slots(CfsExfat *f, ExDir *d, uint32_t need,
                            uint32_t *out) {
     uint32_t epc = f->cluster_size / EXFAT_ENTRY_SIZE;
-    if (need == 0 || need > epc) { errno = ENAMETOOLONG; return -1; }
+    if (need == 0 || need > 255) { errno = ENAMETOOLONG; return -1; }
     uint64_t total = d->data_len / EXFAT_ENTRY_SIZE;
-    uint32_t run = 0, run_at = 0;
+    uint64_t run = 0, run_at = 0;
     for (uint64_t slot = 0; slot < total; slot++) {
-        uint32_t within = (uint32_t)(slot % epc);
-        if (within == 0) run = 0;
         uint8_t b;
         if (clusters_read(f, d->cl, d->nclusters,
                           slot * EXFAT_ENTRY_SIZE, &b, 1) != 0)
             return -1;
         if (b == 0x00) {
+            /* The end marker: use the free tail of this cluster when the set
+             * fits, otherwise turn the tail into deleted entries and append
+             * enough clusters for the set. */
+            uint32_t within = (uint32_t)(slot % epc);
             if (epc - within >= need) {
                 *out = (uint32_t)slot;
                 return dir_marker_after(f, d, *out + need);
             }
             uint64_t old_total = total;
             if (dir_tail_fill(f, d, slot, old_total) != 0) return -1;
-            if (dir_extend(f, d, 1) != 0) return -1;
+            if (dir_extend(f, d, (need + epc - 1) / epc) != 0) return -1;
             *out = (uint32_t)old_total;
             return dir_marker_after(f, d, *out + need);
         }
         if (!(b & 0x80)) {
-            if (run == 0) run_at = (uint32_t)slot;
-            if (++run == need) { *out = run_at; return 0; }
+            if (run == 0) run_at = slot;
+            if (++run == need) { *out = (uint32_t)run_at; return 0; }
         } else {
             run = 0;
         }
     }
     uint64_t old_total = total;
-    if (dir_extend(f, d, 1) != 0) return -1;
+    if (dir_extend(f, d, (need + epc - 1) / epc) != 0) return -1;
     *out = (uint32_t)old_total;
     return dir_marker_after(f, d, *out + need);
 }
@@ -957,42 +1017,68 @@ typedef int (*ExScanFn)(CfsExfat *f, const ExEnt *e, void *ctx);
 
 /* Walk the directory stream.  Entry sets are decoded only after their
  * checksum verifies; the secondary slots of a set (valid or not) are skipped
- * so a corrupt secondary can never be mistaken for an entry of its own. */
+ * so a corrupt secondary can never be mistaken for an entry of its own.
+ *
+ * A set may span a cluster boundary (exFAT allows it, and a 255-unit name
+ * cannot fit in a 512-byte cluster any other way), so a set that crosses is
+ * reassembled from the stream with clusters_read() rather than decoded from
+ * the current cluster's buffer. */
 static int dir_scan(CfsExfat *f, ExDir *d, ExScanFn fn, void *ctx) {
     uint32_t epc = f->cluster_size / EXFAT_ENTRY_SIZE;
+    uint64_t total = d->data_len / EXFAT_ENTRY_SIZE;
+    if (d->nclusters == 0) return 0;
     uint8_t *cbuf = malloc(f->cluster_size);
-    if (!cbuf) { errno = ENOMEM; return -1; }
+    uint8_t *set = malloc(256 * EXFAT_ENTRY_SIZE);
+    if (!cbuf || !set) {
+        free(cbuf);
+        free(set);
+        errno = ENOMEM;
+        return -1;
+    }
     int rc = 0;
-    for (uint32_t ci = 0; ci < d->nclusters && rc == 0; ci++) {
-        if (read_cluster(f, d->cl[ci], cbuf) != 0) { rc = -1; break; }
-        for (uint32_t si = 0; si < epc; si++) {
-            uint64_t slot = (uint64_t)ci * epc + si;
-            if ((slot + 1) * EXFAT_ENTRY_SIZE > d->data_len) goto done;
-            uint8_t *e = cbuf + (size_t)si * EXFAT_ENTRY_SIZE;
-            if (e[0] == 0x00) goto done;
-            if (!(e[0] & 0x80)) continue;
-            if (e[0] == 0x85) {
-                uint32_t sec = e[1];
-                uint32_t n = sec + 1;
-                if (sec < 2 || n > epc - si) continue;
-                ExEnt ent;
-                uint64_t ent_off = cluster_off(f, d->cl[ci]) +
-                                   (uint64_t)si * EXFAT_ENTRY_SIZE;
-                if (ent_parse_set(e, n, &ent) == 0) {
-                    /* ent_parse_set fills the parsed fields; the location is
-                     * the scanner's to supply. */
-                    ent.slot = (uint32_t)slot;
-                    ent.ent_off = ent_off;
-                    int r = fn(f, &ent, ctx);
-                    if (r < 0) { rc = -1; goto done; }
-                    if (r > 0) goto done;
-                }
-                si += n - 1;
-            }
+    uint32_t ci = 0;
+    if (read_cluster(f, d->cl[0], cbuf) != 0) { rc = -1; goto done; }
+    for (uint64_t slot = 0; slot < total; ) {
+        /* The buffer always has to hold the cluster that `slot` falls in.
+         * sets are advanced as a unit below, but single slots are walked one
+         * at a time, so the reload belongs here and not after a set. */
+        uint32_t nci = (uint32_t)(slot / epc);
+        if (nci != ci) {
+            if (read_cluster(f, d->cl[nci], cbuf) != 0) { rc = -1; goto done; }
+            ci = nci;
         }
+        uint32_t si = (uint32_t)(slot % epc);
+        uint8_t *e = cbuf + (size_t)si * EXFAT_ENTRY_SIZE;
+        if (e[0] == 0x00) break;
+        if (e[0] != 0x85) { slot++; continue; }
+        uint32_t sec = e[1];
+        uint32_t n = sec + 1;
+        if (sec < 2 || slot + n > total) { slot++; continue; }
+        ExEnt ent;
+        int ok;
+        if (n <= epc - si) {
+            ok = ent_parse_set(e, n, &ent) == 0;
+        } else {
+            if (clusters_read(f, d->cl, d->nclusters,
+                              slot * EXFAT_ENTRY_SIZE, set,
+                              (size_t)n * EXFAT_ENTRY_SIZE) != 0) {
+                rc = -1;
+                goto done;
+            }
+            ok = ent_parse_set(set, n, &ent) == 0;
+        }
+        if (ok) {
+            ent.slot = (uint32_t)slot;
+            ent.ent_off = dir_slot_off(f, d, (uint32_t)slot);
+            int r = fn(f, &ent, ctx);
+            if (r < 0) { rc = -1; goto done; }
+            if (r > 0) goto done;
+        }
+        slot += n;
     }
 done:
     free(cbuf);
+    free(set);
     return rc;
 }
 
@@ -1098,7 +1184,72 @@ static int exfat_commit(CfsExfat *f) {
 }
 
 /* ── entry set creation and update ──────────────────────────── */
-static int ent_update_stream(CfsExfat *f, uint64_t ent_off, uint32_t first,
+/* Open a directory so that an entry inside it can be addressed.  The node's
+ * recorded length may be stale — a directory grows after the path walk that
+ * produced the node — so a FAT chain longer than the record is accepted;
+ * only a chain shorter than the record is an error.  (A stale NoFatChain
+ * length cannot be stretched that way and stays exact.) */
+static int dir_open_lenient(CfsExfat *f, const ExNode *n, ExDir *d) {
+    if (n->is_root || n->no_fat_chain) return dir_open_node(f, n, d);
+    uint32_t *cl = NULL, ncl = 0;
+    if (chain_load(f, n->first, 0, n->data_len, 0, 1, &cl, &ncl) != 0)
+        return -1;
+    uint64_t want = n->data_len / f->cluster_size +
+                    (n->data_len % f->cluster_size ? 1 : 0);
+    if ((uint64_t)ncl < want) { free(cl); errno = EIO; return -1; }
+    memset(d, 0, sizeof *d);
+    d->first = n->first;
+    d->self_ent_off = n->ent_off;
+    d->is_root = 0;
+    d->no_fat_chain = 0;
+    d->pfirst = n->pfirst;
+    d->plen = n->plen;
+    d->pis_root = n->pis_root;
+    d->pnofat = n->pnofat;
+    d->has_parent = n->has_parent;
+    d->cl = cl;
+    d->nclusters = ncl;
+    d->data_len = (uint64_t)ncl * f->cluster_size;
+    if (d->data_len / EXFAT_ENTRY_SIZE > 0xFFFFFFFFull) {
+        free(cl);
+        d->cl = NULL;
+        errno = EIO;
+        return -1;
+    }
+    return 0;
+}
+
+/* Open the directory that contains `d`, when the path walk recorded it. */
+static int parent_dir_of(CfsExfat *f, const ExDir *d, ExDir *out) {
+    if (!d->has_parent) { errno = EINVAL; return -1; }
+    ExNode pn;
+    memset(&pn, 0, sizeof pn);
+    pn.first = d->pfirst;
+    pn.data_len = d->plen;
+    pn.is_root = d->pis_root;
+    pn.no_fat_chain = d->pnofat;
+    return dir_open_lenient(f, &pn, out);
+}
+
+/* Map the absolute offset of an entry set's primary into `d`'s stream. */
+static int dir_find_slot(CfsExfat *f, const ExDir *d, uint64_t ent_off,
+                         uint64_t *slot) {
+    if (ent_off < f->heap_byte) return -1;
+    uint64_t rel = ent_off - f->heap_byte;
+    uint64_t within = rel % f->cluster_size;
+    if (within % EXFAT_ENTRY_SIZE) return -1;
+    uint32_t cl = (uint32_t)(rel / f->cluster_size) + 2;
+    uint32_t epc = f->cluster_size / EXFAT_ENTRY_SIZE;
+    for (uint32_t i = 0; i < d->nclusters; i++)
+        if (d->cl[i] == cl) {
+            *slot = (uint64_t)i * epc + within / EXFAT_ENTRY_SIZE;
+            return 0;
+        }
+    return -1;
+}
+
+static int ent_update_stream(CfsExfat *f, const ExDir *parent,
+                             uint64_t ent_off, uint32_t first,
                              uint64_t data_len, uint64_t vdl, int nofat,
                              int touch_mtime) {
     uint8_t head[EXFAT_ENTRY_SIZE];
@@ -1107,27 +1258,43 @@ static int ent_update_stream(CfsExfat *f, uint64_t ent_off, uint32_t first,
     uint32_t sec = head[1];
     if (sec < 2 || sec > 255) { errno = EIO; return -1; }
     uint32_t n = sec + 1;
-    uint64_t within = (ent_off - f->heap_byte) % f->cluster_size;
-    if (within + (uint64_t)n * EXFAT_ENTRY_SIZE > f->cluster_size) {
-        errno = EIO;
-        return -1;
+    uint64_t slot = 0;
+    int via_dir = parent && dir_find_slot(f, parent, ent_off, &slot) == 0;
+    if (!via_dir) {
+        /* Without the parent's chain only a set that fits inside one
+         * cluster can be rewritten in place. */
+        uint64_t within = (ent_off - f->heap_byte) % f->cluster_size;
+        if (within + (uint64_t)n * EXFAT_ENTRY_SIZE > f->cluster_size) {
+            errno = EIO;
+            return -1;
+        }
     }
     uint8_t *buf = malloc((size_t)n * EXFAT_ENTRY_SIZE);
     if (!buf) { errno = ENOMEM; return -1; }
-    if (fs_read(f, ent_off, buf, (size_t)n * EXFAT_ENTRY_SIZE) != 0) {
-        free(buf);
-        return -1;
-    }
+    int rc;
+    if (via_dir)
+        rc = clusters_read(f, parent->cl, parent->nclusters,
+                           slot * EXFAT_ENTRY_SIZE, buf,
+                           (size_t)n * EXFAT_ENTRY_SIZE);
+    else
+        rc = fs_read(f, ent_off, buf, (size_t)n * EXFAT_ENTRY_SIZE);
+    if (rc != 0) { free(buf); return -1; }
     if (touch_mtime) wr32(buf + 12, exfat_now());
     uint8_t *stream = buf + EXFAT_ENTRY_SIZE;
     if (stream[0] != 0xC0) { free(buf); errno = EIO; return -1; }
-    int alloc = (first != 0 || data_len != 0);
-    stream[1] = (uint8_t)((alloc ? 0x01 : 0) | (alloc && nofat ? 0x02 : 0));
+    /* AllocationPossible is always 1 for a Stream Extension entry (spec
+     * 7.6.2.1), even for an empty file; NoFatChain only when allocated. */
+    stream[1] = (uint8_t)(0x01 | (first != 0 && nofat ? 0x02 : 0));
     wr64(stream + 8, vdl);
     wr32(stream + 20, first);
     wr64(stream + 24, data_len);
     wr16(buf + 2, exfat_sum16(buf, (size_t)n * EXFAT_ENTRY_SIZE));
-    int rc = fs_write(f, ent_off, buf, (size_t)n * EXFAT_ENTRY_SIZE);
+    if (via_dir)
+        rc = clusters_write(f, parent->cl, parent->nclusters,
+                            slot * EXFAT_ENTRY_SIZE, buf,
+                            (size_t)n * EXFAT_ENTRY_SIZE);
+    else
+        rc = fs_write(f, ent_off, buf, (size_t)n * EXFAT_ENTRY_SIZE);
     free(buf);
     return rc;
 }
@@ -1137,6 +1304,18 @@ static uint64_t dir_slot_off(const CfsExfat *f, const ExDir *d, uint32_t slot) {
     uint32_t ci = slot / epc;
     uint32_t si = slot % epc;
     return cluster_off(f, d->cl[ci]) + (uint64_t)si * EXFAT_ENTRY_SIZE;
+}
+
+/* Rewrite the entry set of `d` itself, which lives in d's parent. */
+static int dir_update_self(CfsExfat *f, const ExDir *d, uint32_t first,
+                           uint64_t data_len, uint64_t vdl, int nofat,
+                           int touch_mtime) {
+    ExDir p;
+    if (parent_dir_of(f, d, &p) != 0) return -1;
+    int rc = ent_update_stream(f, &p, d->self_ent_off, first, data_len, vdl,
+                               nofat, touch_mtime);
+    dir_close(&p);
+    return rc;
 }
 
 
@@ -1151,8 +1330,7 @@ static int dir_to_fat_chain(CfsExfat *f, ExDir *d) {
     }
     d->no_fat_chain = 0;
     if (!d->is_root) {
-        if (ent_update_stream(f, d->self_ent_off, d->first, d->data_len,
-                              d->data_len, 0, 0) != 0)
+        if (dir_update_self(f, d, d->first, d->data_len, d->data_len, 0, 0) != 0)
             return -1;
     }
     return 0;
@@ -1210,8 +1388,7 @@ static int dir_extend(CfsExfat *f, ExDir *d, uint32_t add) {
     d->data_len += (uint64_t)add * f->cluster_size;
     free(newcl);
     if (!d->is_root) {
-        if (ent_update_stream(f, d->self_ent_off, d->first, d->data_len,
-                              d->data_len, 0, 0) != 0)
+        if (dir_update_self(f, d, d->first, d->data_len, d->data_len, 0, 0) != 0)
             return -1;
     }
     return 0;
@@ -1233,8 +1410,7 @@ static int dir_add_entry(CfsExfat *f, ExDir *d, const char *name,
     uint32_t ne = ((uint32_t)nunits + 14u) / 15u;
     uint32_t sec = 1 + ne;
     uint32_t nent = 1 + sec;
-    uint32_t epc = f->cluster_size / EXFAT_ENTRY_SIZE;
-    if (nent > epc) { errno = ENAMETOOLONG; return -1; }
+    if (nent > 256 || sec > 255) { errno = ENAMETOOLONG; return -1; }
 
     uint8_t *set = calloc(1, (size_t)nent * EXFAT_ENTRY_SIZE);
     if (!set) { errno = ENOMEM; return -1; }
@@ -1247,7 +1423,7 @@ static int dir_add_entry(CfsExfat *f, ExDir *d, const char *name,
     wr32(set + 16, ts);
     uint8_t *stream = set + EXFAT_ENTRY_SIZE;
     stream[0] = 0xC0;
-    stream[1] = (uint8_t)((first != 0 || data_len != 0) ? 0x01 : 0x00);
+    stream[1] = 0x01;   /* AllocationPossible is always 1 for a stream */
     stream[3] = (uint8_t)nunits;
     wr16(stream + 4, exfat_name_hash(units, nunits));
     wr64(stream + 8, vdl);
@@ -1309,6 +1485,15 @@ static void node_from_ent(const ExEnt *e, ExNode *n) {
     n->no_fat_chain = (e->sflags >> 1) & 1;
 }
 
+/* Record that `p` is the directory that contains `n`. */
+static void node_set_parent(ExNode *n, const ExNode *p) {
+    n->pfirst = p->first;
+    n->plen = p->is_root ? 0 : p->data_len;
+    n->pis_root = p->is_root;
+    n->pnofat = p->no_fat_chain;
+    n->has_parent = 1;
+}
+
 static int path_split(const char *path, char *buf, size_t bufsz,
                       char **comp, int maxcomp, int *ncomp) {
     if (!path) { errno = EINVAL; return -1; }
@@ -1339,16 +1524,23 @@ static int resolve_path(CfsExfat *f, const char *path, int want_ent,
     int n;
     if (path_split(path, buf, sizeof buf, comp, 64, &n) != 0) return -1;
 
-    ExNode cur;
+    ExNode cur, parent;
     root_node(f, &cur);
-    ExNode stack[64];
+    memset(&parent, 0, sizeof parent);
+    ExNode stack[64], pstack[64];
     int depth = 0;
 
     for (int i = 0; i < n; i++) {
         if (!strcmp(comp[i], ".")) continue;
         if (!strcmp(comp[i], "..")) {
-            if (depth > 0) cur = stack[--depth];
-            else root_node(f, &cur);
+            if (depth > 0) {
+                depth--;
+                cur = stack[depth];
+                parent = pstack[depth];
+            } else {
+                root_node(f, &cur);
+                memset(&parent, 0, sizeof parent);
+            }
             continue;
         }
         if (!cur.is_root && cur.first == 0) { errno = ENOTDIR; return -1; }
@@ -1360,13 +1552,21 @@ static int resolve_path(CfsExfat *f, const char *path, int want_ent,
         if (r != 0) return -1;
         if (i == n - 1) {
             if (want_ent) *out_ent = e;
-            if (out_node) node_from_ent(&e, out_node);
+            if (out_node) {
+                node_from_ent(&e, out_node);
+                node_set_parent(out_node, &cur);
+            }
             return 0;
         }
         if (!(e.attr & EXFAT_ATTR_DIR)) { errno = ENOTDIR; return -1; }
         if (depth >= 64) { errno = ENAMETOOLONG; return -1; }
-        stack[depth++] = cur;
+        stack[depth] = cur;
+        pstack[depth] = parent;
+        depth++;
+        ExNode prev = cur;
         node_from_ent(&e, &cur);
+        node_set_parent(&cur, &prev);
+        parent = prev;
     }
     /* The path ended in "." or ".." (or was "/"): the final entry is the
      * directory we are standing in, which has no primary entry of its own
@@ -1379,6 +1579,7 @@ static int resolve_path(CfsExfat *f, const char *path, int want_ent,
         out_ent->vdl = cur.data_len;
         out_ent->ent_off = cur.ent_off;
         out_ent->sflags = cur.no_fat_chain ? 0x02 : 0;
+        out_ent->synthetic = 1;
         if (n > 0) snprintf(out_ent->name, sizeof out_ent->name, "%s",
                             comp[n - 1]);
         else snprintf(out_ent->name, sizeof out_ent->name, "/");
@@ -1407,7 +1608,12 @@ static int split_parent(CfsExfat *f, const char *path, ExNode *parent,
             o += l;
         }
         joined[o] = 0;
-        if (resolve_path(f, joined, 0, parent, NULL) != 0) return -1;
+        ExEnt pe;
+        if (resolve_path(f, joined, 1, parent, &pe) != 0) return -1;
+        /* The parent of a new entry must be a directory.  Without this a
+         * file whose length happens to be a whole number of clusters opens
+         * as a directory stream and the new entry overwrites its data. */
+        if (!(pe.attr & EXFAT_ATTR_DIR)) { errno = ENOTDIR; return -1; }
     }
     snprintf(leaf, leafsz, "%s", comp[n - 1]);
     return 0;
@@ -1433,6 +1639,7 @@ static int parse_geometry(CfsExfat *f, const uint8_t *bs) {
     f->num_fats       = bs[110];
     f->active_fat     = (le16(bs + 106) & 1u) ? 1u : 0u;
 
+    if (f->fat_offset < 24) { errno = EINVAL; return -1; }   /* boot region */
     if (f->fat_offset == 0 || f->fat_length == 0 || f->heap_offset == 0 ||
         f->cluster_count == 0 || f->cluster_count > EXFAT_MAX_CLUSTERS ||
         (f->num_fats != 1 && f->num_fats != 2)) {
@@ -1727,9 +1934,15 @@ static int empty_cb(CfsExfat *f, const ExEnt *e, void *v) {
 int cfs_exfat_unlink(CfsExfat *f, const char *path) {
     if (!f || !path) { errno = EINVAL; return -1; }
     if (!f->writable) { errno = EROFS; return -1; }
-    ExNode n;
+    ExNode n, pnode;
+    char leaf[1024];
     ExEnt e;
+    if (split_parent(f, path, &pnode, leaf, sizeof leaf) != 0) return -1;
     if (resolve_path(f, path, 1, &n, &e) != 0) return -1;
+    /* "." and ".." resolve to a synthesised entry with no primary entry of
+     * its own; deleting one would free the directory's chain and leave its
+     * old entry set behind.  POSIX asks for EINVAL. */
+    if (e.synthetic || e.sec_count == 0) { errno = EINVAL; return -1; }
     if (e.attr & EXFAT_ATTR_DIR) {
         if (n.is_root) { errno = EINVAL; return -1; }
         ExDir d;
@@ -1741,33 +1954,41 @@ int cfs_exfat_unlink(CfsExfat *f, const char *path) {
         if (c.any) { errno = ENOTEMPTY; return -1; }
     }
 
-    uint64_t expected = e.data_len;
     uint32_t *cl = NULL, ncl = 0;
-    if (chain_load(f, e.first_cluster, (e.sflags >> 1) & 1, expected, 1, 1,
-                   &cl, &ncl) != 0)
+    if (file_chain_load(f, e.first_cluster, (e.sflags >> 1) & 1, e.data_len,
+                        &cl, &ncl) != 0)
         return -1;
 
     if (exfat_begin_write(f) != 0) { free(cl); return -1; }
 
-    /* Clear InUse on the primary and every secondary entry. */
+    /* Clear InUse on the primary and every secondary entry.  The set may
+     * straddle a cluster boundary, so address it through the parent. */
     uint32_t nent = (uint32_t)e.sec_count + 1;
     uint8_t *set = malloc((size_t)nent * EXFAT_ENTRY_SIZE);
     if (!set) { free(cl); errno = ENOMEM; return -1; }
-    uint64_t within = (e.ent_off - f->heap_byte) % f->cluster_size;
-    if (within + (uint64_t)nent * EXFAT_ENTRY_SIZE > f->cluster_size) {
+    ExDir pd;
+    if (dir_open_node(f, &pnode, &pd) != 0) {
+        free(set);
+        free(cl);
+        return -1;
+    }
+    uint64_t slot = 0;
+    if (dir_find_slot(f, &pd, e.ent_off, &slot) != 0) {
+        dir_close(&pd);
         free(set);
         free(cl);
         errno = EIO;
         return -1;
     }
-    if (fs_read(f, e.ent_off, set, (size_t)nent * EXFAT_ENTRY_SIZE) != 0) {
-        free(set);
-        free(cl);
-        return -1;
+    int rc = clusters_read(f, pd.cl, pd.nclusters, slot * EXFAT_ENTRY_SIZE,
+                           set, (size_t)nent * EXFAT_ENTRY_SIZE);
+    if (rc == 0) {
+        for (uint32_t i = 0; i < nent; i++)
+            set[(size_t)i * EXFAT_ENTRY_SIZE] &= 0x7Fu;
+        rc = clusters_write(f, pd.cl, pd.nclusters, slot * EXFAT_ENTRY_SIZE,
+                            set, (size_t)nent * EXFAT_ENTRY_SIZE);
     }
-    for (uint32_t i = 0; i < nent; i++)
-        set[(size_t)i * EXFAT_ENTRY_SIZE] &= 0x7Fu;
-    int rc = fs_write(f, e.ent_off, set, (size_t)nent * EXFAT_ENTRY_SIZE);
+    dir_close(&pd);
     free(set);
     if (rc == 0) free_chain(f, cl, ncl);
     free(cl);
@@ -1784,8 +2005,8 @@ int cfs_exfat_read_file(CfsExfat *f, const char *path, void *buf,
     if (e.attr & EXFAT_ATTR_DIR) { errno = EISDIR; return -1; }
 
     uint32_t *cl = NULL, ncl = 0;
-    if (chain_load(f, e.first_cluster, (e.sflags >> 1) & 1, e.data_len, 1, 1,
-                   &cl, &ncl) != 0)
+    if (file_chain_load(f, e.first_cluster, (e.sflags >> 1) & 1, e.data_len,
+                        &cl, &ncl) != 0)
         return -1;
     uint64_t want = e.data_len < (uint64_t)bufsz ? e.data_len : bufsz;
     uint64_t disk = want < e.vdl ? want : e.vdl;
@@ -1894,9 +2115,24 @@ static int file_commit_meta(CfsExfatFile *fh) {
     if (!fh->dirty) return 0;
     CfsExfat *f = fh->f;
     uint32_t first = fh->nclusters ? fh->clusters[0] : 0;
-    if (ent_update_stream(f, fh->ent_off, first, fh->size, fh->vdl,
-                          fh->no_fat_chain, 1) != 0)
-        return -1;
+    int rc;
+    if (fh->has_parent) {
+        ExNode pn;
+        memset(&pn, 0, sizeof pn);
+        pn.first = fh->pfirst;
+        pn.data_len = fh->plen;
+        pn.is_root = fh->pis_root;
+        pn.no_fat_chain = fh->pnofat;
+        ExDir pd;
+        if (dir_open_lenient(f, &pn, &pd) != 0) return -1;
+        rc = ent_update_stream(f, &pd, fh->ent_off, first, fh->size, fh->vdl,
+                               fh->no_fat_chain, 1);
+        dir_close(&pd);
+    } else {
+        rc = ent_update_stream(f, NULL, fh->ent_off, first, fh->size, fh->vdl,
+                               fh->no_fat_chain, 1);
+    }
+    if (rc != 0) return -1;
     fh->first_cluster = first;
     fh->dirty = 0;
     return 0;
@@ -1918,7 +2154,11 @@ int cfs_exfat_file_open(CfsExfat *f, const char *path, int flags,
         errno = EROFS;
         return -1;
     }
+    if (!strcmp(path, "/") || !*path) { errno = EISDIR; return -1; }
     ExEnt e;
+    ExNode parent;
+    char leaf[1024];
+    if (split_parent(f, path, &parent, leaf, sizeof leaf) != 0) return -1;
     int found = resolve_path(f, path, 1, NULL, &e) == 0;
     if (!found && errno != ENOENT) return -1;
 
@@ -1928,22 +2168,23 @@ int cfs_exfat_file_open(CfsExfat *f, const char *path, int flags,
     if (found && (flags & CFS_EXFAT_TRUNC)) {
         if (exfat_begin_write(f) != 0) return -1;
         uint32_t *cl = NULL, ncl = 0;
-        if (chain_load(f, e.first_cluster, (e.sflags >> 1) & 1, e.data_len, 1,
-                       1, &cl, &ncl) != 0)
+        if (file_chain_load(f, e.first_cluster, (e.sflags >> 1) & 1,
+                            e.data_len, &cl, &ncl) != 0)
             return -1;
         if (ncl) free_chain(f, cl, ncl);
         free(cl);
         e.first_cluster = 0;
         e.data_len = 0;
         e.vdl = 0;
-        if (ent_update_stream(f, e.ent_off, 0, 0, 0, 0, 1) != 0) return -1;
+        ExDir pd;
+        if (dir_open_lenient(f, &parent, &pd) != 0) return -1;
+        int urc = ent_update_stream(f, &pd, e.ent_off, 0, 0, 0, 0, 1);
+        dir_close(&pd);
+        if (urc != 0) return -1;
     }
 
     if (!found) {
         if (exfat_begin_write(f) != 0) return -1;
-        ExNode parent;
-        char leaf[1024];
-        if (split_parent(f, path, &parent, leaf, sizeof leaf) != 0) return -1;
         ExDir d;
         if (dir_open_node(f, &parent, &d) != 0) return -1;
         int rc = dir_add_entry(f, &d, leaf, EXFAT_ATTR_ARCHIVE, 0, 0, 0, &e);
@@ -1962,9 +2203,14 @@ int cfs_exfat_file_open(CfsExfat *f, const char *path, int flags,
     fh->first_cluster = e.first_cluster;
     fh->no_fat_chain = (e.sflags >> 1) & 1;
     fh->writable = f->writable;
+    fh->pfirst = parent.first;
+    fh->plen = parent.is_root ? 0 : parent.data_len;
+    fh->pis_root = parent.is_root;
+    fh->pnofat = parent.no_fat_chain;
+    fh->has_parent = 1;
 
-    if (chain_load(f, e.first_cluster, fh->no_fat_chain, e.data_len, 1, 1,
-                   &fh->clusters, &fh->nclusters) != 0) {
+    if (file_chain_load(f, e.first_cluster, fh->no_fat_chain, e.data_len,
+                        &fh->clusters, &fh->nclusters) != 0) {
         free(fh);
         return -1;
     }
@@ -2009,8 +2255,11 @@ ssize_t cfs_exfat_file_write(CfsExfatFile *fh, const void *buf, size_t size,
     int old_dirty = fh->dirty;
     uint64_t end = offset + size;
     if (file_ensure(fh, end) != 0) return -1;
-    if (offset > fh->size &&
-        file_zero_range(fh, fh->size, offset) != 0) {
+    /* [ValidDataLength, DataLength) must read as zero.  A write past the VDL
+     * — including a write beyond EOF, where the gap is [size, offset) — has
+     * to zero everything it jumps over before the VDL advances, or stale
+     * cluster bytes become visible. */
+    if (offset > fh->vdl && file_zero_range(fh, fh->vdl, offset) != 0) {
         file_rollback_growth(fh, old_nclusters, old_nofat, old_dirty);
         return -1;
     }
@@ -2018,10 +2267,8 @@ ssize_t cfs_exfat_file_write(CfsExfatFile *fh, const void *buf, size_t size,
         file_rollback_growth(fh, old_nclusters, old_nofat, old_dirty);
         return -1;
     }
-    if (end > fh->size) {
-        fh->size = end;
-        fh->vdl = end;
-    }
+    if (end > fh->size) fh->size = end;
+    if (end > fh->vdl) fh->vdl = end;
     fh->dirty = 1;
     return (ssize_t)size;
 }

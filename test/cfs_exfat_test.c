@@ -50,6 +50,8 @@ static const char *P_REV_OUT;
 static const char *P_REV2;
 static const char *P_REV2_CFS;
 static const char *P_REV2_OUT;
+static const char *P_REG;
+static const char *P_REG2;
 
 static const char *own_scratch(const char *name) {
     const char *p = scratch_path(name);
@@ -336,6 +338,11 @@ static void patch_u32(CFS *c, uint64_t abs, uint32_t v) {
                      (uint8_t)(v >> 16), (uint8_t)(v >> 24) };
     CHK(cfs_block_write(c, b, 4, (off_t)abs) == 0, "patch u32");
 }
+static void patch_u64(CFS *c, uint64_t abs, uint64_t v) {
+    uint8_t b[8];
+    for (int i = 0; i < 8; i++) b[i] = (uint8_t)(v >> (8 * i));
+    CHK(cfs_block_write(c, b, 8, (off_t)abs) == 0, "patch u64");
+}
 static uint32_t get_u32(CFS *c, uint64_t abs) {
     uint8_t b[4];
     if (cfs_block_read(c, b, 4, (off_t)abs) != 4) return 0;
@@ -508,6 +515,13 @@ static void test_functional(void) {
         cfs_exfat_unlink(f, p);
     }
     made = 0;
+    uint64_t many_prim = 0, dl_before = 0, dl_after = 0;
+    CHK(find_root_entry(c, BASE, &b, "many", &many_prim) == 0 &&
+        many_prim != 0, "locate /many's entry");
+    uint8_t dlb[8];
+    if (many_prim &&
+        cfs_block_read(c, dlb, 8, (off_t)(many_prim + 32 + 24)) == 8)
+        dl_before = le64(dlb);
     for (int i = 0; i < 35; i++) {
         char p[64], v[8];
         snprintf(p, sizeof p, "/many/g%03d.txt", i);
@@ -515,6 +529,13 @@ static void test_functional(void) {
         if (cfs_exfat_write_file(f, p, v, strlen(v)) == 0) made++;
     }
     CHK(made == 35, "35 replacements reuse the deleted slots");
+    /* The directory's DataLength must not change: the replacement sets went
+     * into freed slots, they did not append new clusters. */
+    if (many_prim &&
+        cfs_block_read(c, dlb, 8, (off_t)(many_prim + 32 + 24)) == 8)
+        dl_after = le64(dlb);
+    CHK(dl_before != 0 && dl_after == dl_before,
+        "the replacements did not grow the directory");
 
     /* Fill most of the volume, then prove allocation refuses cleanly. */
     uint64_t t2 = 0, f2 = 0;
@@ -1058,6 +1079,7 @@ static void test_geometry(void) {
              b.cluster_count + 2, 4);
     TRY_GEOM("heap overlapping the FAT is EINVAL", 88, b.fat_off, 4);
     TRY_GEOM("NumberOfFats 0 is EINVAL", 110, 0, 1);
+    TRY_GEOM("FAT offset inside the boot region is EINVAL", 80, 4, 4);
 #undef TRY_GEOM
 
     /* VolumeLength = 0 (u64 at 72). */
@@ -1139,6 +1161,233 @@ static void test_nofat(void) {
     unlink(P_CFS);
 }
 
+/* ── regressions found by an independent review ─────────────── */
+static int all_zero(const uint8_t *p, size_t n) {
+    for (size_t i = 0; i < n; i++)
+        if (p[i]) return 0;
+    return 1;
+}
+
+static void test_regressions(void) {
+    printf("[r3] review regressions: parent type, '.', spanning sets, VDL\n");
+    CFS *c = mk_container(P_REG, BASE, SMALL_SZ);
+    CHK(c != NULL, "40MB fixture for the 512-byte-cluster cases");
+    if (!c) return;
+    XBpb b;
+    if (read_bpb(c, BASE, &b) != 0) {
+        CHK(0, "read BPB");
+        cfs_close(c);
+        unlink(P_REG);
+        return;
+    }
+    printf("  geometry: %u B/sector, %u B/cluster\n", b.bps, b.cluster_size);
+    CHK(b.cluster_size == 512, "the fixture has 512-byte clusters (16 slots)");
+
+    CfsExfat *f = cfs_exfat_open(c, BASE, SMALL_SZ, 1);
+    CHK(f != NULL, "open the fixture");
+    if (!f) { cfs_close(c); unlink(P_REG); return; }
+
+    /* (a) mkdir under a file must not open the file's data as a directory. */
+    size_t cs = b.cluster_size;
+    uint8_t *pat = malloc(cs);
+    if (pat) {
+        pattern(pat, cs, 77);
+        CHK(cfs_exfat_write_file(f, "/plain.bin", pat, cs) == 0,
+            "write a file that is exactly one cluster");
+        uint64_t t0 = 0, f0 = 0, t1 = 0, f1 = 0;
+        CHK(cfs_exfat_statfs(f, &t0, &f0) == 0, "statfs before the refused mkdir");
+        CHKFAIL(cfs_exfat_mkdir(f, "/plain.bin/child"), ENOTDIR,
+                "mkdir under a file is ENOTDIR");
+        CHK(check_file(f, "/plain.bin", pat, cs),
+            "the file's data survives the refused mkdir");
+        CHK(cfs_exfat_statfs(f, &t1, &f1) == 0 && f0 == f1,
+            "the refused mkdir did not leak a cluster");
+        free(pat);
+    }
+
+    /* (b) "." and ".." are not deletable. */
+    CHK(cfs_exfat_mkdir(f, "/d") == 0, "mkdir /d");
+    CHKFAIL(cfs_exfat_unlink(f, "/d/."), EINVAL, "unlink /d/. is EINVAL");
+    CHKFAIL(cfs_exfat_unlink(f, "/d/.."), EINVAL, "unlink /d/.. is EINVAL");
+    CfsExfatEntry e;
+    CHK(cfs_exfat_stat(f, "/d", &e) == 0 && e.is_dir,
+        "/d still exists after the refusals");
+
+    /* (c) A 255-unit name needs 19 slots; a 512-byte cluster holds 16, so
+     * the set has to cross a cluster boundary both to disk and back. */
+    char name[257], path[300];
+    memset(name, 'q', 255);
+    name[255] = 0;
+    snprintf(path, sizeof path, "/%s", name);
+    uint8_t payload[8] = { 9, 8, 7, 6, 5, 4, 3, 2 };
+    CHK(cfs_exfat_write_file(f, path, payload, sizeof payload) == 0,
+        "write a 255-unit name on 512-byte clusters");
+    CHK(cfs_exfat_stat(f, path, &e) == 0 && e.size == sizeof payload &&
+        !e.is_dir, "stat finds the spanning entry set");
+    CHK(check_file(f, path, payload, sizeof payload),
+        "the spanning set's data reads back");
+    cfs_exfat_close(f);
+
+    CfsExfat *g = cfs_exfat_open(c, BASE, SMALL_SZ, 0);
+    CHK(g != NULL, "reopen read-only for a fresh directory scan");
+    if (g) {
+        CHK(cfs_exfat_stat(g, path, &e) == 0 && e.size == sizeof payload,
+            "the spanning entry set survives a reopen");
+        CfsExfatEntry ls[16];
+        int n = cfs_exfat_ls(g, "/", ls, 16);
+        CHK(n == 3, "root lists all three entries after the reopen");
+        cfs_exfat_close(g);
+    }
+    cfs_close(c);
+    unlink(P_REG);
+
+    /* (d) ValueDataLength: [VDL, DataLength) reads as zero, and a write past
+     * the VDL zeroes the span it jumps over -- inside the readable range and
+     * on an append at EOF.  A foreign writer (Windows preallocation) can
+     * leave VDL < DataLength, so patch the entries to look like one. */
+    CFS *c2 = mk_container(P_REG2, BASE, SMALL_SZ);
+    CHK(c2 != NULL, "VDL fixture");
+    if (!c2) return;
+    XBpb b2;
+    if (read_bpb(c2, BASE, &b2) != 0) {
+        CHK(0, "read BPB");
+        cfs_close(c2);
+        unlink(P_REG2);
+        return;
+    }
+    CfsExfat *v = cfs_exfat_open(c2, BASE, SMALL_SZ, 1);
+    CHK(v != NULL, "open the VDL fixture");
+    if (!v) { cfs_close(c2); unlink(P_REG2); return; }
+
+    enum { VSZ = 3000 };
+    uint8_t *want1 = malloc(VSZ), *want2 = malloc(VSZ);
+    if (want1 && want2) {
+        pattern(want1, VSZ, 11);
+        pattern(want2, VSZ, 12);
+        CHK(cfs_exfat_write_file(v, "/v1.bin", want1, VSZ) == 0,
+            "write /v1.bin");
+        CHK(cfs_exfat_write_file(v, "/v2.bin", want2, VSZ) == 0,
+            "write /v2.bin");
+        uint64_t p1 = 0, p2 = 0;
+        CHK(find_root_entry(c2, BASE, &b2, "v1.bin", &p1) == 0 && p1 != 0,
+            "locate /v1.bin's entry");
+        CHK(find_root_entry(c2, BASE, &b2, "v2.bin", &p2) == 0 && p2 != 0,
+            "locate /v2.bin's entry");
+        if (p1 && p2) {
+            patch_u64(c2, p1 + 32 + 8, 10);       /* stream ValidDataLength */
+            resum_set(c2, p1);
+            patch_u64(c2, p2 + 32 + 8, 10);
+            resum_set(c2, p2);
+        }
+        cfs_exfat_close(v);
+        v = cfs_exfat_open(c2, BASE, SMALL_SZ, 1);
+        CHK(v != NULL, "reopen after the VDL patch");
+        if (v && p1 && p2) {
+            uint8_t got[VSZ + 8];
+            CfsExfatFile *fh = NULL;
+            CHK(cfs_exfat_file_open(v, "/v1.bin", 0, &fh) == 0,
+                "open the patched /v1.bin");
+            if (fh) {
+                CHK(cfs_exfat_file_size(fh) == VSZ, "size is unchanged");
+                CHK(cfs_exfat_file_read(fh, got, VSZ - 10, 10) == VSZ - 10 &&
+                    all_zero(got, VSZ - 10), "[VDL,size) reads as zero");
+                CHK(cfs_exfat_file_write(fh, "ABCDEFGH", 8, 1000) == 8,
+                    "write inside the readable span");
+                CHK(cfs_exfat_file_read(fh, got, VSZ, 0) == VSZ,
+                    "read the whole file back");
+                CHK(memcmp(got, want1, 10) == 0, "[0,VDL) is intact");
+                CHK(all_zero(got + 10, 990),
+                    "the write zeroed [VDL,offset) instead of exposing stale bytes");
+                CHK(memcmp(got + 1000, "ABCDEFGH", 8) == 0,
+                    "the write landed at its offset");
+                CHK(all_zero(got + 1008, VSZ - 1008),
+                    "past the advanced VDL reads as zero");
+                cfs_exfat_file_close(fh);
+            }
+            fh = NULL;
+            CHK(cfs_exfat_file_open(v, "/v1.bin", 0, &fh) == 0,
+                "reopen /v1.bin");
+            if (fh) {
+                memset(got, 0xAA, sizeof got);
+                CHK(cfs_exfat_file_read(fh, got, VSZ, 0) == VSZ &&
+                    memcmp(got + 1000, "ABCDEFGH", 8) == 0 &&
+                    all_zero(got + 10, 990),
+                    "the committed VDL survives a reopen");
+                cfs_exfat_file_close(fh);
+            }
+            fh = NULL;
+            CHK(cfs_exfat_file_open(v, "/v2.bin", 0, &fh) == 0,
+                "open the patched /v2.bin");
+            if (fh) {
+                CHK(cfs_exfat_file_write(fh, "IJKLMNOP", 8, VSZ) == 8,
+                    "append past EOF");
+                CHK(cfs_exfat_file_size(fh) == VSZ + 8, "size grows by the append");
+                memset(got, 0xAA, sizeof got);
+                CHK(cfs_exfat_file_read(fh, got, VSZ + 8, 0) == VSZ + 8,
+                    "read the appended file");
+                CHK(memcmp(got, want2, 10) == 0 &&
+                    all_zero(got + 10, VSZ - 10) &&
+                    memcmp(got + VSZ, "IJKLMNOP", 8) == 0,
+                    "the append exposed no stale bytes below EOF");
+                cfs_exfat_file_close(fh);
+            }
+        }
+        free(want1);
+        free(want2);
+    }
+
+    /* (e) AllocationPossible is 1 even for an empty file. */
+    CfsExfatFile *zf = NULL;
+    if (cfs_exfat_file_open(v, "/z.bin", CFS_EXFAT_CREATE, &zf) == 0) {
+        cfs_exfat_file_close(zf);
+        uint64_t zp = 0;
+        CHK(find_root_entry(c2, BASE, &b2, "z.bin", &zp) == 0 && zp != 0,
+            "locate /z.bin's entry");
+        uint8_t flag = 0;
+        CHK(zp && cfs_block_read(c2, &flag, 1, (off_t)(zp + 32 + 1)) == 1 &&
+            flag == 0x01, "an empty file's stream says AllocationPossible");
+    }
+
+    /* (f) a preallocated tail on a FAT chain -- more clusters than
+     * DataLength needs -- must still read; some writers allocate ahead. */
+    uint8_t *pbuf = malloc(1024);
+    if (v && pbuf) {
+        pattern(pbuf, 1024, 21);
+        CHK(cfs_exfat_write_file(v, "/pre.bin", pbuf, 1024) == 0,
+            "write a two-cluster file");
+        uint8_t one[512];
+        pattern(one, sizeof one, 22);
+        CHK(cfs_exfat_write_file(v, "/pad.bin", one, sizeof one) == 0,
+            "write a one-cluster file to borrow its cluster");
+        uint64_t ppre = 0, ppad = 0;
+        CHK(find_root_entry(c2, BASE, &b2, "pre.bin", &ppre) == 0 && ppre != 0,
+            "locate /pre.bin's entry");
+        CHK(find_root_entry(c2, BASE, &b2, "pad.bin", &ppad) == 0 && ppad != 0,
+            "locate /pad.bin's entry");
+        if (ppre && ppad) {
+            uint32_t pre_first = get_u32(c2, ppre + 32 + 20);
+            uint32_t pad_first = get_u32(c2, ppad + 32 + 20);
+            uint32_t second = 0;
+            if (read_fat(c2, BASE, &b2, pre_first, &second) == 0 &&
+                second < 0xFFFFFFF8u)
+                write_fat(c2, BASE, &b2, second, pad_first);
+            cfs_exfat_close(v);
+            v = cfs_exfat_open(c2, BASE, SMALL_SZ, 0);
+            CHK(v != NULL, "reopen after extending the chain");
+            if (v) {
+                CHK(check_file(v, "/pre.bin", pbuf, 1024),
+                    "the file reads with a preallocated tail");
+                cfs_exfat_close(v);
+            }
+            v = NULL;
+        }
+    }
+    free(pbuf);
+    if (v) cfs_exfat_close(v);
+    cfs_close(c2);
+    unlink(P_REG2);
+}
+
 int main(void) {
     signal(SIGALRM, on_alarm);
     alarm(600);
@@ -1153,12 +1402,15 @@ int main(void) {
     P_REV2 = own_scratch("test_exfat_rev4k.img");
     P_REV2_CFS = own_scratch("test_exfat_rev4k.cfs");
     P_REV2_OUT = own_scratch("test_exfat_rev4k_out.img");
+    P_REG = own_scratch("test_exfat_reg.cfs");
+    P_REG2 = own_scratch("test_exfat_reg2.cfs");
     fprintf(stderr, "scratch: %s\n", scratch_dir());
 
     test_functional();
     test_corruption();
     test_geometry();
     test_nofat();
+    test_regressions();
     test_reverse();
     test_reverse_4k();
 
