@@ -1348,6 +1348,23 @@ static void test_regressions(void) {
             flag == 0x01, "an empty file's stream says AllocationPossible");
     }
 
+    /* (e2) One handle per entry: a stale handle must not outlive unlink and
+     * write through a reused slot, and a second handle would overwrite the
+     * first one's size/chain at close. */
+    if (v) {
+        uint8_t fb[8] = { 1, 2, 3, 4, 5, 6, 7, 8 };
+        CHK(cfs_exfat_write_file(v, "/h.bin", fb, sizeof fb) == 0,
+            "write /h.bin");
+        CfsExfatFile *h1 = NULL, *h2 = NULL;
+        CHK(cfs_exfat_file_open(v, "/h.bin", 0, &h1) == 0, "open /h.bin");
+        CHKFAIL(cfs_exfat_file_open(v, "/h.bin", 0, &h2), EBUSY,
+                "a second handle on the same file is EBUSY");
+        CHKFAIL(cfs_exfat_unlink(v, "/h.bin"), EBUSY,
+                "unlink while a handle is open is EBUSY");
+        if (h1) CHK(cfs_exfat_file_close(h1) == 0, "close the handle");
+        CHK(cfs_exfat_unlink(v, "/h.bin") == 0, "unlink after close");
+    }
+
     /* (f) a preallocated tail on a FAT chain -- more clusters than
      * DataLength needs -- must still read; some writers allocate ahead. */
     uint8_t *pbuf = malloc(1024);

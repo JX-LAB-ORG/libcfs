@@ -1943,6 +1943,11 @@ int cfs_exfat_unlink(CfsExfat *f, const char *path) {
      * its own; deleting one would free the directory's chain and leave its
      * old entry set behind.  POSIX asks for EINVAL. */
     if (e.synthetic || e.sec_count == 0) { errno = EINVAL; return -1; }
+    /* A handle left open on this entry would write through the slot after
+     * the chain is freed and the slot reused, silently overwriting another
+     * file (and its close would rewrite that file's stream entry). */
+    for (CfsExfatFile *h = f->files; h; h = h->next)
+        if (h->ent_off == e.ent_off) { errno = EBUSY; return -1; }
     if (e.attr & EXFAT_ATTR_DIR) {
         if (n.is_root) { errno = EINVAL; return -1; }
         ExDir d;
@@ -1983,10 +1988,20 @@ int cfs_exfat_unlink(CfsExfat *f, const char *path) {
     int rc = clusters_read(f, pd.cl, pd.nclusters, slot * EXFAT_ENTRY_SIZE,
                            set, (size_t)nent * EXFAT_ENTRY_SIZE);
     if (rc == 0) {
+        /* Keep the original bytes: clearing InUse is several block writes
+         * when the set straddles a cluster, and a failure part-way left a
+         * half-deleted set (the primary gone, name secondaries still live)
+         * that fsck reports as an unknown entry type. */
+        uint8_t *save = malloc((size_t)nent * EXFAT_ENTRY_SIZE);
+        if (save) memcpy(save, set, (size_t)nent * EXFAT_ENTRY_SIZE);
         for (uint32_t i = 0; i < nent; i++)
             set[(size_t)i * EXFAT_ENTRY_SIZE] &= 0x7Fu;
         rc = clusters_write(f, pd.cl, pd.nclusters, slot * EXFAT_ENTRY_SIZE,
                             set, (size_t)nent * EXFAT_ENTRY_SIZE);
+        if (rc != 0 && save)
+            clusters_write(f, pd.cl, pd.nclusters, slot * EXFAT_ENTRY_SIZE,
+                           save, (size_t)nent * EXFAT_ENTRY_SIZE);
+        free(save);
     }
     dir_close(&pd);
     free(set);
@@ -2165,29 +2180,61 @@ int cfs_exfat_file_open(CfsExfat *f, const char *path, int flags,
     if (found && (e.attr & EXFAT_ATTR_DIR)) { errno = EISDIR; return -1; }
     if (!found && !(flags & CFS_EXFAT_CREATE)) { errno = ENOENT; return -1; }
 
+    /* Parent state as the handle will record it; the create branch below
+     * refreshes it if adding the entry grows or converts the directory. */
+    uint32_t fh_pfirst = parent.first;
+    uint64_t fh_plen = parent.is_root ? 0 : parent.data_len;
+    int fh_pis_root = parent.is_root;
+    int fh_pnofat = parent.no_fat_chain;
+
+    /* One handle per file at a time: each handle snapshots the chain and the
+     * directory entry, and two writable handles disagreeing at close wrote
+     * over each other's size/first cluster and leaked the loser's clusters.
+     * Refusing the second handle is the honest contract for this driver.
+     * Checked before TRUNC so a refused open changes nothing. */
+    if (found) {
+        for (CfsExfatFile *h = f->files; h; h = h->next)
+            if (h->ent_off == e.ent_off) { errno = EBUSY; return -1; }
+    }
+
     if (found && (flags & CFS_EXFAT_TRUNC)) {
         if (exfat_begin_write(f) != 0) return -1;
         uint32_t *cl = NULL, ncl = 0;
         if (file_chain_load(f, e.first_cluster, (e.sflags >> 1) & 1,
                             e.data_len, &cl, &ncl) != 0)
             return -1;
+        /* Clear the entry before releasing the chain.  The other order freed
+         * the clusters first, so a failed entry write left the on-disk entry
+         * pointing at clusters the bitmap now called free: the file became
+         * unopenable and fsck reported "cluster is marked as free". */
+        ExDir pd;
+        if (dir_open_lenient(f, &parent, &pd) != 0) { free(cl); return -1; }
+        int urc = ent_update_stream(f, &pd, e.ent_off, 0, 0, 0, 0, 1);
+        dir_close(&pd);
+        if (urc != 0) { free(cl); return -1; }
         if (ncl) free_chain(f, cl, ncl);
         free(cl);
         e.first_cluster = 0;
         e.data_len = 0;
         e.vdl = 0;
-        ExDir pd;
-        if (dir_open_lenient(f, &parent, &pd) != 0) return -1;
-        int urc = ent_update_stream(f, &pd, e.ent_off, 0, 0, 0, 0, 1);
-        dir_close(&pd);
-        if (urc != 0) return -1;
     }
+
+    /* One handle per file at a time was checked above, before TRUNC. */
 
     if (!found) {
         if (exfat_begin_write(f) != 0) return -1;
         ExDir d;
         if (dir_open_node(f, &parent, &d) != 0) return -1;
         int rc = dir_add_entry(f, &d, leaf, EXFAT_ATTR_ARCHIVE, 0, 0, 0, &e);
+        /* The add can grow the directory and convert it from NoFatChain to a
+         * FAT chain (dir_extend); the handle must record the state after
+         * that, or its close cannot find a set in the new clusters. */
+        if (rc == 0) {
+            fh_pfirst = d.first;
+            fh_plen = d.data_len;
+            fh_pis_root = d.is_root;
+            fh_pnofat = d.no_fat_chain;
+        }
         dir_close(&d);
         if (rc != 0) return -1;
     }
@@ -2203,10 +2250,10 @@ int cfs_exfat_file_open(CfsExfat *f, const char *path, int flags,
     fh->first_cluster = e.first_cluster;
     fh->no_fat_chain = (e.sflags >> 1) & 1;
     fh->writable = f->writable;
-    fh->pfirst = parent.first;
-    fh->plen = parent.is_root ? 0 : parent.data_len;
-    fh->pis_root = parent.is_root;
-    fh->pnofat = parent.no_fat_chain;
+    fh->pfirst = fh_pfirst;
+    fh->plen = fh_plen;
+    fh->pis_root = fh_pis_root;
+    fh->pnofat = fh_pnofat;
     fh->has_parent = 1;
 
     if (file_chain_load(f, e.first_cluster, fh->no_fat_chain, e.data_len,
