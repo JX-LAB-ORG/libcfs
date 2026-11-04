@@ -44,7 +44,13 @@ typedef struct CfsFat CfsFat;
  * when a valid LFN sequence precedes the entry, otherwise the decoded 8.3
  * name (lowercased where the NT case flags ask for it).  `short_name` is
  * always the decoded 8.3 alias; a lookup matches either spelling, the way
- * DOS tools let a volume be reached by its short names. */
+ * DOS tools let a volume be reached by its short names.
+ *
+ * The 8.3 bytes are copied as stored (OEM code page), not transcoded: a
+ * name that only exists as a short name and contains bytes >= 0x80 is
+ * returned as those raw bytes, which may not be valid UTF-8.  ASCII short
+ * names are exact; long names arrive through the LFN entries as UTF-16 and
+ * are converted properly. */
 typedef struct {
     char     name[768];       /* LFN is at most 255 UTF-16 units (3 bytes/unit) */
     char     short_name[16];

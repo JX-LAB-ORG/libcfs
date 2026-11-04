@@ -672,7 +672,10 @@ int main(int argc, char *argv[]) {
     if (!strcmp(cmd, "verify")) {
         if (argc < 3) { usage(argv[0]); return 1; }
         unsigned vf = 0;
-        for (int i = 3; i < argc; i++) if (!strcmp(argv[i], "--deep")) vf |= CFS_VERIFY_DEEP;
+        for (int i = 3; i < argc; i++) {
+            if (!strcmp(argv[i], "--deep")) vf |= CFS_VERIFY_DEEP;
+            else { fprintf(stderr, "verify: unknown option '%s'\n", argv[i]); return 1; }
+        }
         /* Unlike the other commands this one does not go through cfs_open():
          * a container cfs_open() rejects is the one most worth verifying. */
         int rc = cfs_verify(argv[2], vf, stdout);
@@ -823,6 +826,14 @@ int main(int argc, char *argv[]) {
             else if (!strcmp(argv[i], "-g")) gpt = 1;
             else if (!strcmp(argv[i], "--raw")) raw = 1;
             else if (!strcmp(argv[i], "--disk") && i + 1 < argc) disk_kind = argv[++i];
+            else {
+                fprintf(stderr, "mkfs: unknown option '%s'\n", argv[i]);
+                return 1;
+            }
+        }
+        if (gpt && !part_req) {
+            fprintf(stderr, "mkfs: -g needs -p <n> (the table is built with the partitions)\n");
+            return 1;
         }
         if (part_req && part < 1) {
             fprintf(stderr, "mkfs: -p needs a partition number >= 1\n");
@@ -971,6 +982,18 @@ int main(int argc, char *argv[]) {
                 install_usage(argv[0]);
                 return 1;
             }
+        }
+        if (root_req && !uefi && !live) {
+            fprintf(stderr, "install: --root applies to --live and --uefi only\n");
+            return 1;
+        }
+        if (esp_raw && !uefi) {
+            fprintf(stderr, "install: --esp-raw only makes sense with --uefi\n");
+            return 1;
+        }
+        if (gpt && (bare || (!part_req && !uefi && !live))) {
+            fprintf(stderr, "install: -g applies to -p (and is the default for --live/--uefi)\n");
+            return 1;
         }
         if (uefi && (part_req || bare)) {
             fprintf(stderr, "install: --uefi builds its own layout; drop -p/--bare\n");
@@ -1352,6 +1375,7 @@ int main(int argc, char *argv[]) {
         for (int i = 6; i < argc; i++) {
             if (!strcmp(argv[i], "--boot")) boot = 1;
             else if (!strcmp(argv[i], "--guid") && i + 1 < argc) guid = argv[++i];
+            else { fprintf(stderr, "partadd: unknown option '%s'\n", argv[i]); return 1; }
         }
 
         CFS *c = cfs_open(cfs_path, CFS_RDWR);
@@ -1396,6 +1420,7 @@ int main(int argc, char *argv[]) {
         for (int i = 5; i < argc; i++) {
             if (!strcmp(argv[i], "--boot")) boot = 1;
             else if (!strcmp(argv[i], "--no-boot")) boot = 0;
+            else { fprintf(stderr, "parttype: unknown option '%s'\n", argv[i]); return 1; }
         }
         CFS *c = cfs_open(argv[2], CFS_RDWR);
         if (!c) { perror(argv[2]); return 1; }
@@ -1521,6 +1546,16 @@ int main(int argc, char *argv[]) {
                 fprintf(stderr, "partattr: unknown option '%s'\n", argv[i]);
                 return 1;
             }
+        }
+        if (set && clear) {
+            fprintf(stderr, "partattr: give --set or --clear, not both\n");
+            return 1;
+        }
+        if ((set || clear) && (bits & 4ULL)) {
+            /* cfs_part_attr_set masks bit 2 out: the legacy bootable flag is
+             * the MBR/active-bit model and lives in parttype. */
+            fprintf(stderr, "partattr: bit 2 is the bootable flag; use parttype --boot/--no-boot\n");
+            return 1;
         }
         CFS *c = cfs_open(argv[2], (set || clear) ? CFS_RDWR : CFS_RDONLY);
         if (!c) { perror(argv[2]); return 1; }
@@ -1682,6 +1717,7 @@ int main(int argc, char *argv[]) {
         /* cfs-tool disktype <cfs> [ssd|hdd|usb|sd] — query or declare the
          * drive identity the container carries. */
         if (argc < 3) { usage(argv[0]); return 1; }
+        if (argc > 4) { fprintf(stderr, "disktype: too many arguments\n"); return 1; }
         CFS *c = cfs_open(argv[2], argc > 3 ? CFS_RDWR : CFS_RDONLY);
         if (!c) { perror(argv[2]); return 1; }
         if (argc > 3) {

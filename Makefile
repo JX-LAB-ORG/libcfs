@@ -92,13 +92,13 @@ test/ext2_read.o: test/ext2_read.c test/ext2_read.h
 cfs_path.o: cfs_path.c cfs_path.h
 	cc $(CFLAGS) -c cfs_path.c -o cfs_path.o
 
-cfs_preload.so: cfs_preload.c cfs_path.o cfs.o cfs_flash.o cfs_dedup.o ../libcpool/cpenc.o ../libcpool/bwt.o
+cfs_preload.so: cfs_preload.c cfs_path.o cfs.o cfs_flash.o cfs_dedup.o ../libcpool/cpenc.o ../libcpool/bwt.o cfs.h cfs_format.h cfs_dedup.h
 	cc $(CFLAGS) -fPIC cfs_preload.c cfs_path.o cfs.o cfs_flash.o cfs_dedup.o ../libcpool/cpenc.o ../libcpool/bwt.o -shared -ldl -lm -o cfs_preload.so
 
 cfs-tool: cfs-tool.c cfs.o cfs_flash.o cfs_part.o cfs_dedup.o cfs_verify.o cfs_mkfs_fat32.o cfs_fat.o cfs_mkfs_exfat.o cfs_mkfs_ext4.c cfs_mkfs_swap.c cfs_ext4_install.o cfs_iso9660.o ../libcpool/cpenc.o ../libcpool/bwt.o
 	cc $(CFLAGS) cfs-tool.c cfs.o cfs_flash.o cfs_part.o cfs_dedup.o cfs_verify.o cfs_mkfs_fat32.o cfs_fat.o cfs_mkfs_exfat.o cfs_mkfs_ext4.c cfs_mkfs_swap.c cfs_ext4_install.o cfs_iso9660.o ../libcpool/cpenc.o ../libcpool/bwt.o -lm -o cfs-tool
 
-cfs_block_hook.so: cfs_block_hook.c cfs.o cfs_flash.o cfs_part.o cfs_dedup.o ../libcpool/cpenc.o ../libcpool/bwt.o
+cfs_block_hook.so: cfs_block_hook.c cfs.o cfs_flash.o cfs_part.o cfs_dedup.o ../libcpool/cpenc.o ../libcpool/bwt.o cfs.h cfs_format.h cfs_part.h cfs_dedup.h
 	cc $(CFLAGS) -fPIC cfs_block_hook.c cfs.o cfs_flash.o cfs_part.o cfs_dedup.o ../libcpool/cpenc.o ../libcpool/bwt.o -shared -ldl -lm -o cfs_block_hook.so
 
 # The seal test needs OpenSSL headers *and* a linkable libcrypto.  The Debian
