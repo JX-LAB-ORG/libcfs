@@ -232,6 +232,9 @@ int     cfs_mkfs_fat32(CFS *cfs, uint64_t disk_sz);
 int     cfs_mkfs_fat32_at(CFS *cfs, uint64_t base_off, uint64_t size);
 int     cfs_mkfs_exfat(CFS *cfs, uint64_t disk_sz);
 int     cfs_mkfs_exfat_at(CFS *cfs, uint64_t base_off, uint64_t size);
+/* Same, with sectors-per-cluster forced (0 = choose by volume size). */
+int     cfs_mkfs_exfat_at_spc(CFS *cfs, uint64_t base_off, uint64_t size,
+                              uint32_t spc);
 int     cfs_mkfs_swap(CFS *cfs, uint64_t disk_sz);
 int     cfs_mkfs_swap_at(CFS *cfs, uint64_t base_off, uint64_t size);
 

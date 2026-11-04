@@ -133,14 +133,18 @@ static void show_log(const char *path) {
 }
 
 /* ── containers and images ──────────────────────────────────── */
-static CFS *mk_container(const char *path, uint64_t base, uint64_t size) {
+static CFS *mk_container_spc(const char *path, uint64_t base, uint64_t size,
+                             uint32_t spc) {
     unlink(path);
     CFS *c = cfs_create(path);
     if (!c) return NULL;
     if (cfs_set_raw(c) != 0) { cfs_close(c); return NULL; }
     if (cfs_block_resize(c, base + size) != 0) { cfs_close(c); return NULL; }
-    if (cfs_mkfs_exfat_at(c, base, size) != 0) { cfs_close(c); return NULL; }
+    if (cfs_mkfs_exfat_at_spc(c, base, size, spc) != 0) { cfs_close(c); return NULL; }
     return c;
+}
+static CFS *mk_container(const char *path, uint64_t base, uint64_t size) {
+    return mk_container_spc(path, base, size, 0);
 }
 
 static CFS *mk_raw(const char *path, uint64_t total) {
@@ -1113,7 +1117,7 @@ static void test_geometry(void) {
 /* ── NoFatChain: a contiguous stream ignores the FAT ────────── */
 static void test_nofat(void) {
     printf("[n1] NoFatChain (contiguous) stream read by the driver\n");
-    CFS *c = mk_container(P_CFS, BASE, SMALL_SZ);
+    CFS *c = mk_container_spc(P_CFS, BASE, SMALL_SZ, 1);
     CHK(c != NULL, "NoFatChain fixture");
     if (!c) return;
     CfsExfat *f = cfs_exfat_open(c, BASE, SMALL_SZ, 1);
@@ -1253,7 +1257,7 @@ static int all_zero(const uint8_t *p, size_t n) {
 
 static void test_regressions(void) {
     printf("[r3] review regressions: parent type, '.', spanning sets, VDL\n");
-    CFS *c = mk_container(P_REG, BASE, SMALL_SZ);
+    CFS *c = mk_container_spc(P_REG, BASE, SMALL_SZ, 1);
     CHK(c != NULL, "40MB fixture for the 512-byte-cluster cases");
     if (!c) return;
     XBpb b;
@@ -1328,7 +1332,7 @@ static void test_regressions(void) {
      * the VDL zeroes the span it jumps over -- inside the readable range and
      * on an append at EOF.  A foreign writer (Windows preallocation) can
      * leave VDL < DataLength, so patch the entries to look like one. */
-    CFS *c2 = mk_container(P_REG2, BASE, SMALL_SZ);
+    CFS *c2 = mk_container_spc(P_REG2, BASE, SMALL_SZ, 1);
     CHK(c2 != NULL, "VDL fixture");
     if (!c2) return;
     XBpb b2;

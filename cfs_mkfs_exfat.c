@@ -96,6 +96,15 @@ int cfs_mkfs_exfat(CFS *c, uint64_t disk_sz) {
 }
 
 int cfs_mkfs_exfat_at(CFS *c, uint64_t base_off, uint64_t size) {
+    return cfs_mkfs_exfat_at_spc(c, base_off, size, 0);
+}
+
+/* sectors_per_cluster: 0 = pick by volume size (the recommendation below),
+ * 1..k = force that value if the layout fits.  Tests and tools that must
+ * exercise a small-cluster layout (an entry set that spans clusters needs a
+ * 512-byte cluster) pass 1 explicitly; exFAT itself has no minimum. */
+int cfs_mkfs_exfat_at_spc(CFS *c, uint64_t base_off, uint64_t size,
+                          uint32_t spc_req) {
     if (!c || base_off % EXFAT_SECTOR) return -1;
     /* Capacity first: cfs_block_write refuses anything past the declared
      * size, so the formatter must declare it before it writes. */
@@ -113,8 +122,10 @@ int cfs_mkfs_exfat_at(CFS *c, uint64_t base_off, uint64_t size) {
      * 32GB, 128KB above).  Shrink or grow from there until ClusterCount is
      * inside exFAT's window — a smaller cluster means more of them — and
      * refuse rather than write a volume whose cluster count is illegal. */
-    uint32_t spc = total_sects < 256ull * 1024 * 1024 / EXFAT_SECTOR ? 8 :
+    uint32_t spc = spc_req ? spc_req :
+                   total_sects < 256ull * 1024 * 1024 / EXFAT_SECTOR ? 8 :
                    total_sects < 32ull * 1024 * 1024 * 1024 / EXFAT_SECTOR ? 64 : 256;
+    if (spc > EXFAT_MAX_SPC) return -1;
     uint32_t fat_len = 0, clu_count = 0;
     for (;;) {
         if (exfat_layout(total_sects, spc, &fat_len, &clu_count) == 0) {
