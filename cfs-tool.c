@@ -793,7 +793,7 @@ int main(int argc, char *argv[]) {
     if (!strcmp(cmd, "mkfs")) {
         /* cfs-tool mkfs <fstype> <size> <out.cfs> [-p <n>] [-g]
          * Self-contained: writes fs structures directly, no external tools. */
-        if (argc < 4) {
+        if (argc < 5) {
             fprintf(stderr, "Usage: %s mkfs <fstype> <size> <out.cfs> [-p <n>] [-g]\n", argv[0]);
             fprintf(stderr, "  fstype: ext4 | fat32 | exfat | swap\n");
             fprintf(stderr, "  size:   100M, 1G, 10G, etc.\n");
@@ -825,11 +825,18 @@ int main(int argc, char *argv[]) {
         }
 
         uint64_t disk_sz = 0;
-        {   char *end; double v = strtod(size_str, &end);
-            if (*end == 'G' || *end == 'g') disk_sz = (uint64_t)(v * 1073741824.0);
-            else if (*end == 'M' || *end == 'm') disk_sz = (uint64_t)(v * 1048576.0);
-            else if (*end == 'K' || *end == 'k') disk_sz = (uint64_t)(v * 1024.0);
-            else if (*end == 0) disk_sz = (uint64_t)v;
+        if (parse_flash_size(size_str, &disk_sz) != 0) {
+            /* strtod used to accept "inf", "100Mjunk" and short arguments;
+             * the shared parser rejects trailing characters, signs and
+             * overflow. */
+            fprintf(stderr, "mkfs: bad size '%s' (bytes, or K/M/G suffix)\n",
+                    size_str);
+            return 1;
+        }
+        if (disk_sz > (1ULL << 44)) {
+            fprintf(stderr, "mkfs: size %s is beyond what a container can address\n",
+                    size_str);
+            return 1;
         }
         if (disk_sz < 262144) { fprintf(stderr, "mkfs: size too small (min 256KB)\n"); return 1; }
         if (part_req && disk_sz < 2ULL * 1024 * 1024) {
