@@ -202,7 +202,7 @@ path the process resolves is real by the time the kernel sees it.
 | `install <iso> <size> <cfs> --uefi [--esp <size>] [--root <size>]` | UEFI-bootable disk: ESP with the ISO's EFI loader + system partition |
 | `install <iso> <size> <cfs> -p n [-g]` | n equal Linux partitions, install into partition n |
 | `install <iso> <size> <cfs> --bare` | whole device, no partition table (tests) |
-| `partlabel` / `partadd` / `partdel` / `parttype` / `partlist` / `partwrite` | partition table |
+| `partlabel` / `partadd` / `partdel` / `parttype` / `partlist` / `partwrite` / `partread` / `partattr` | partition table and partition I/O |
 | `dedup <cfs> [--stats] [--dry] [--no-compact] [--gc]` | merge / dedup / reclaim |
 | `compact <cfs>` | rewrite and reclaim orphaned blocks |
 | `verify <cfs> [--deep]` | self-check (see below) |

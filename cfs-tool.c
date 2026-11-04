@@ -76,7 +76,11 @@ static void usage(const char *prog) {    FILE *f = usage_fp ? usage_fp : stderr;
         "                                  Change partition type/boot flag\n"
         "  partlist <cfs>                  Print partition table\n"
         "  partwrite <cfs> <n> <src>       Write file into partition\n"
-        "  flash init <cfs> <tag> --type nor|nand|mcu|emmc --size 16M\n"
+        "  partread <cfs> <n> <out> [--offset N] [--len N]\n"
+        "                                  Read a partition back\n"
+        "  partattr <cfs> <n> [--set HEX|--clear HEX]\n"
+        "                                  Show or change GPT attribute bits\n"
+        "  flash init <cfs> <tag> --type nor|nand|mcu --size 16M\n"
         "                                  Create a flash medium\n"
         "                                  [--page N --erase N --sector N\n"
         "                                   --erased 0xFF] [--xip]\n"
@@ -1415,6 +1419,104 @@ int main(int argc, char *argv[]) {
         return 0;
     }
 
+    if (!strcmp(cmd, "partread")) {
+        /* cfs-tool partread <cfs> <n> <out> [--offset N] [--len N]
+         *
+         * The mirror of partwrite: read a partition back without exporting
+         * the whole device and slicing it with dd.  Defaults to the whole
+         * partition. */
+        if (argc < 5) { fprintf(stderr, "Usage: %s partread <cfs> <n> <out> [--offset N] [--len N]\n", argv[0]); return 1; }
+        uint64_t poff = 0, plen = 0;
+        int have_len = 0;
+        for (int i = 5; i < argc; i++) {
+            if (!strcmp(argv[i], "--offset") && i + 1 < argc) {
+                if (parse_flash_size(argv[++i], &poff) != 0) { fprintf(stderr, "partread: bad --offset\n"); return 1; }
+            } else if (!strcmp(argv[i], "--len") && i + 1 < argc) {
+                if (parse_flash_size(argv[++i], &plen) != 0) { fprintf(stderr, "partread: bad --len\n"); return 1; }
+                have_len = 1;
+            } else {
+                fprintf(stderr, "partread: unknown option '%s'\n", argv[i]);
+                return 1;
+            }
+        }
+        CFS *c = cfs_open(argv[2], CFS_RDONLY);
+        if (!c) { perror(argv[2]); return 1; }
+        int idx = atoi(argv[3]);
+        CfsPartition p;
+        if (cfs_part_get(c, idx, &p) != 0) {
+            fprintf(stderr, "partread: no such partition %d\n", idx);
+            cfs_close(c); return 1;
+        }
+        if (poff >= p.size) { fprintf(stderr, "partread: offset past the partition\n"); cfs_close(c); return 1; }
+        if (!have_len || plen > p.size - poff) plen = p.size - poff;
+        FILE *o = fopen(argv[4], "wb");
+        if (!o) { perror(argv[4]); cfs_close(c); return 1; }
+        uint8_t *buf = malloc(1024 * 1024);
+        int rc = 0;
+        if (!buf) rc = 1;
+        for (uint64_t done = 0; !rc && done < plen; ) {
+            size_t want = (size_t)((plen - done) < (1u << 20) ? (plen - done) : (1u << 20));
+            if (cfs_part_read(c, idx, buf, want, (off_t)(poff + done)) != (ssize_t)want) {
+                fprintf(stderr, "partread: read failed at %llu\n", (unsigned long long)done);
+                rc = 1;
+                break;
+            }
+            if (fwrite(buf, 1, want, o) != want) { perror(argv[4]); rc = 1; break; }
+            done += want;
+        }
+        free(buf);
+        if (fclose(o) != 0) rc = 1;
+        cfs_close(c);
+        if (rc == 0) printf("partread: %llu bytes <- partition %d\n", (unsigned long long)plen, idx);
+        return rc;
+    }
+
+    if (!strcmp(cmd, "partattr")) {
+        /* cfs-tool partattr <cfs> <n> [--set <hex>|--clear <hex>] [--json]
+         *
+         * GPT attribute bits (bit 60 = read-only, bit 2 = legacy bootable).
+         * install --live sets the read-only bit; without this command nothing
+         * else could read or clear it. */
+        if (argc < 4) { fprintf(stderr, "Usage: %s partattr <cfs> <n> [--set HEX|--clear HEX]\n", argv[0]); return 1; }
+        int idx = atoi(argv[3]);
+        int set = 0, clear = 0;
+        uint64_t bits = 0;
+        for (int i = 4; i < argc; i++) {
+            if (!strcmp(argv[i], "--set") && i + 1 < argc) {
+                if (parse_flash_size(argv[++i], &bits) != 0) { fprintf(stderr, "partattr: bad --set\n"); return 1; }
+                set = 1;
+            } else if (!strcmp(argv[i], "--clear") && i + 1 < argc) {
+                if (parse_flash_size(argv[++i], &bits) != 0) { fprintf(stderr, "partattr: bad --clear\n"); return 1; }
+                clear = 1;
+            } else {
+                fprintf(stderr, "partattr: unknown option '%s'\n", argv[i]);
+                return 1;
+            }
+        }
+        CFS *c = cfs_open(argv[2], (set || clear) ? CFS_RDWR : CFS_RDONLY);
+        if (!c) { perror(argv[2]); return 1; }
+        CfsPartition p;
+        if (cfs_part_get(c, idx, &p) != 0) {
+            fprintf(stderr, "partattr: no such partition %d\n", idx);
+            cfs_close(c); return 1;
+        }
+        if (set || clear) {
+            /* cfs_part_attr_set takes a set mask and a clear mask. */
+            int r = cfs_part_attr_set(c, idx, set ? bits : 0, clear ? bits : 0);
+            if (r != 0) {
+                fprintf(stderr, "partattr: set/clear failed (%d)\n", r);
+                cfs_close(c); return 1;
+            }
+            if (cfs_part_get(c, idx, &p) != 0) { cfs_close(c); return 1; }
+        }
+        printf("partition %d: attrs=0x%llx%s%s\n", idx,
+               (unsigned long long)p.attrs,
+               (p.attrs & (1ULL << 60)) ? " ro" : "",
+               (p.bootable) ? " boot" : "");
+        cfs_close(c);
+        return 0;
+    }
+
     if (!strcmp(cmd, "partwrite")) {
         if (argc < 5) { fprintf(stderr, "Usage: %s partwrite <cfs> <n> <src>\n", argv[0]); return 1; }
         CFS *c = cfs_open(argv[2], CFS_RDWR);
@@ -1632,7 +1734,7 @@ int main(int argc, char *argv[]) {
                 }
             }
             if (!type) {
-                fprintf(stderr, "flash init: --type is required (nor|nand|mcu|emmc)\n");
+                fprintf(stderr, "flash init: --type is required (nor|nand|mcu)\n");
                 return 1;
             }
             if (!have_size) {
@@ -1643,7 +1745,9 @@ int main(int argc, char *argv[]) {
             CfsFlashGeom g;
             unsigned flags = 0;
             if (cfs_flash_profile(type, &g, &flags) != 0) {
-                fprintf(stderr, "flash init: unknown type '%s' (nor|nand|mcu|emmc)\n", type);
+                fprintf(stderr, "flash init: unknown type '%s' (nor|nand|mcu; "
+                        "managed media such as emmc/sd are reserved and not "
+                        "implemented)\n", type);
                 return 1;
             }
             g.size = size;

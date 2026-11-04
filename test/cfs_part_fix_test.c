@@ -987,6 +987,51 @@ static void test_attr_same_save(void) {
     unlink(path);
 }
 
+/* f16: the CLI can read a partition and see/change its GPT attributes.
+ *
+ * Before this, install --live was the only thing that could set the
+ * read-only bit and nothing could read a partition back without exporting
+ * the whole device and slicing it with dd. */
+static void test_partread_attr(void) {
+    printf("[f16] partread and partattr\n");
+    static char out[600], iso[600], bin[600];
+    snprintf(out, sizeof out, "%s.f16", path);
+    snprintf(iso, sizeof iso, "%s.f16.iso", path);
+    snprintf(bin, sizeof bin, "%s.f16.bin", path);
+    size_t isz = write_test_iso(iso);
+    CHECK(isz > 0, "build test ISO");
+    if (!isz) return;
+    unlink(out);
+    char *ins[] = { tool, "install", iso, "128M", out, "--live", NULL };
+    CHECK(run_tool(ins) == 0, "install --live");
+
+    char got[512];
+    char *at[] = { tool, "partattr", out, "1", NULL };
+    CHECK(run_tool_capture(at, got, sizeof got) == 0 && strstr(got, "ro"),
+          "partattr shows the read-only bit");
+    char *clr[] = { tool, "partattr", out, "1", "--clear", "0x1000000000000000", NULL };
+    CHECK(run_tool_capture(clr, got, sizeof got) == 0 && !strstr(got, "ro"),
+          "partattr --clear clears it");
+    char *set[] = { tool, "partattr", out, "1", "--set", "0x1000000000000000", NULL };
+    CHECK(run_tool_capture(set, got, sizeof got) == 0 && strstr(got, "ro"),
+          "partattr --set sets it again");
+
+    unlink(bin);
+    char *pr[] = { tool, "partread", out, "1", bin, "--len", "2048", NULL };
+    CHECK(run_tool(pr) == 0, "partread 2048 bytes");
+    FILE *f = fopen(bin, "rb");
+    uint8_t sb[2] = { 0, 0 };
+    if (f) {
+        if (fseek(f, 1024 + 56, SEEK_SET) == 0) CHECK(fread(sb, 1, 2, f) == 2, "read magic");
+        fclose(f);
+    }
+    CHECK(f != NULL && sb[0] == 0x53 && sb[1] == 0xEF,
+          "partread returns the partition's ext4 magic");
+    unlink(bin);
+    unlink(out);
+    unlink(iso);
+}
+
 static const char *only = NULL;
 static int want(const char *id) { return !only || !strcmp(only, id); }
 
@@ -1010,6 +1055,7 @@ int main(int argc, char **argv) {
     if (want("f13")) test_partlist_kind();
     if (want("f14")) test_min_diag();
     if (want("f15")) test_attr_same_save();
+    if (want("f16")) test_partread_attr();
 
     printf("\n=== %d failures ===\n", failed);
     return failed ? 1 : 0;

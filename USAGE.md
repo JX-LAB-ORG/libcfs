@@ -225,6 +225,9 @@ Partition table editing, when you need it:
 ./cfs-tool parttype disk.cfs 1 fat32
 ./cfs-tool partdel disk.cfs 1
 ./cfs-tool partwrite disk.cfs 1 payload.bin             # write a file into a partition
+./cfs-tool partread disk.cfs 1 out.bin --len 2048        # read it back
+./cfs-tool partattr disk.cfs 1                           # GPT attribute bits (ro/…)
+./cfs-tool partattr disk.cfs 1 --clear 0x1000000000000000  # drop the read-only bit
 ```
 
 Types: `linux fat32 fat16 efi swap ntfs 0xNN`.
