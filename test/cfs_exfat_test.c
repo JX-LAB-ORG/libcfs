@@ -1156,6 +1156,89 @@ static void test_nofat(void) {
         free(back);
         cfs_exfat_close(r);
     }
+
+    /* Append past the contiguous run: the driver has to turn the stream into
+     * a FAT chain, keep every old byte and persist the new clusters.  A
+     * foreign/Windows volume can leave a directory or file contiguous, so
+     * this is the write half of NoFatChain support. */
+    uint8_t *extra = malloc(1000);
+    if (extra) pattern(extra, 1000, 6162);
+    CfsExfat *w = cfs_exfat_open(c, BASE, SMALL_SZ, 1);
+    CHK(w != NULL, "reopen the NoFatChain volume for writing");
+    if (w) {
+        CfsExfatFile *fh = NULL;
+        CHK(cfs_exfat_file_open(w, "/contig.bin", 0, &fh) == 0,
+            "open the NoFatChain file");
+        if (fh) {
+            CHK(cfs_exfat_file_write(fh, extra, 1000, 3000) == 1000,
+                "append past the contiguous run");
+            CHK(cfs_exfat_file_close(fh) == 0, "commit the conversion");
+        }
+        cfs_exfat_close(w);
+    }
+    uint8_t flag_now = 0;
+    if (extra)
+        CHK(cfs_block_read(c, &flag_now, 1, (off_t)(stream + 1)) == 1 &&
+            !(flag_now & 0x02), "the stream is a FAT chain after the append");
+    CfsExfat *r2 = cfs_exfat_open(c, BASE, SMALL_SZ, 0);
+    CHK(r2 != NULL, "reopen after the conversion");
+    if (r2 && data && extra) {
+        uint8_t *all = malloc(4000);
+        size_t got = 0;
+        CHK(all && cfs_exfat_read_file(r2, "/contig.bin", all, 4000, &got) == 0 &&
+            got == 4000 && !memcmp(all, data, 3000) &&
+            !memcmp(all + 3000, extra, 1000),
+            "the converted file keeps the old bytes and adds the new");
+        free(all);
+        cfs_exfat_close(r2);
+    } else if (r2) {
+        cfs_exfat_close(r2);
+    }
+    free(extra);
+
+    /* The same conversion on a directory: a contiguous directory that has to
+     * grow while a long-name entry is created in it.  The create extends it
+     * (and converts the chain); the file's close must still find the set. */
+    {
+        CfsExfat *dd = cfs_exfat_open(c, BASE, SMALL_SZ, 1);
+        if (dd) {
+            CHK(cfs_exfat_mkdir(dd, "/d") == 0, "mkdir /d (contiguous case)");
+            cfs_exfat_close(dd);
+        }
+        uint64_t dprim = 0;
+        CHK(find_root_entry(c, BASE, &b, "d", &dprim) == 0 && dprim != 0,
+            "locate /d's entry set");
+        if (dprim) {
+            uint8_t dfv = 0x03;
+            CHK(cfs_block_write(c, &dfv, 1, (off_t)(dprim + 32 + 1)) == 0,
+                "make /d NoFatChain");
+            resum_set(c, dprim);
+        }
+        char lpath[300];
+        lpath[0] = '/';
+        lpath[1] = 'd';
+        lpath[2] = '/';
+        memset(lpath + 3, 'q', 255);
+        lpath[258] = 0;
+        dd = cfs_exfat_open(c, BASE, SMALL_SZ, 1);
+        if (dd && dprim) {
+            CfsExfatFile *lf = NULL;
+            CHK(cfs_exfat_file_open(dd, lpath, CFS_EXFAT_CREATE, &lf) == 0,
+                "create a 255-unit name in the contiguous directory");
+            if (lf) {
+                CHK(cfs_exfat_file_write(lf, "Z", 1, 0) == 1,
+                    "write through the converted directory");
+                CHK(cfs_exfat_file_close(lf) == 0,
+                    "close finds the set in the grown directory");
+            }
+            CfsExfatEntry le;
+            CHK(cfs_exfat_stat(dd, lpath, &le) == 0 && le.size == 1,
+                "the long-name file has its byte after the conversion");
+            cfs_exfat_close(dd);
+        } else if (dd) {
+            cfs_exfat_close(dd);
+        }
+    }
     free(data);
     cfs_close(c);
     unlink(P_CFS);
