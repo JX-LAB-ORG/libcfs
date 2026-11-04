@@ -240,6 +240,13 @@ int     cfs_mkfs_swap_at(CFS *cfs, uint64_t base_off, uint64_t size);
  * complements, so a caller that can make a FAT volume can also fill it. */
 #include "cfs_fat.h"
 
+/* ─── exFAT reader/writer ──────────────────────────────────────
+ * The same shape as cfs_fat.h, for the other formatter above: boot-sector
+ * parsing, entries in checksummed/name-hashed sets, cluster chains, the
+ * allocation bitmap, and file/directory creation and deletion on the range
+ * (base, size). */
+#include "cfs_exfat_fs.h"
+
 /* ─── Stats ────────────────────────────────────────────────── */
 typedef struct {
     uint64_t total_orig_size;
