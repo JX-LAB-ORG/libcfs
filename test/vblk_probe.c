@@ -47,6 +47,28 @@ int main(int argc, char **argv) {
         printf("%u:%u\n", major(st.st_rdev), minor(st.st_rdev));
         return 0;
     }
+    /* readlink(path, buf, 0) must be EINVAL, not an n-1 underflow. */
+    if (!strcmp(cmd, "readlink0")) {
+        char b[8];
+        errno = 0;
+        ssize_t r = readlink(dev, b, 0);
+        printf("%zd:%d\n", r, errno);
+        return 0;
+    }
+    /* dup2() of a device fd onto a number the hook cannot track (below its
+     * slot floor or past its table) must fail with EBADF, not write out of
+     * bounds.  The read afterwards proves the table still works. */
+    if (!strcmp(cmd, "dup2") && argc >= 4) {
+        int fd = open(dev, O_RDONLY);
+        if (fd < 0) { printf("open-fail\n"); return 0; }
+        int nf = atoi(argv[3]);
+        errno = 0;
+        int r = dup2(fd, nf);
+        printf("%d:%d\n", r, errno);
+        char c;                 /* the device fd must still work afterwards */
+        (void)pread(fd, &c, 1, 0);
+        return 0;
+    }
     if (!strcmp(cmd, "read") && argc >= 5) {
         unsigned long off = strtoul(argv[3], 0, 0);
         unsigned long len = strtoul(argv[4], 0, 0);

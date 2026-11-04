@@ -31,6 +31,13 @@ ck "$(./test/vblk_probe /dev/vda1 rdev)" "252:1" "part1 rdev"
 ck "$(./test/vblk_probe /dev/vda2 rdev)" "252:2" "part2 rdev"
 ck "$(./test/vblk_probe /dev/vda ssz)" "512" "ssz 512"
 
+# A zero-length readlink buffer is EINVAL, and a dup2 target the fd table
+# cannot hold (below its slot floor or past the array) is EBADF; both used to
+# underflow/overflow inside the hook.
+ck "$(./test/vblk_probe /dev/vda readlink0)" "-1:22" "readlink(bufsiz=0) is EINVAL"
+ck "$(./test/vblk_probe /dev/vda dup2 17)" "-1:9" "dup2 past the fd table is EBADF"
+ck "$(./test/vblk_probe /dev/vda dup2 100000)" "-1:9" "dup2 far past the table is EBADF"
+
 ck "$(./test/vblk_probe /dev/vda read 510 2)" "55aa" "MBR signature"
 ck "$(./test/vblk_probe /dev/vda1 read 1080 2)" "53ef" "ext4 magic @ part1+1024+56"
 P1=$(./test/vblk_probe /dev/vda1 read 2048 16)

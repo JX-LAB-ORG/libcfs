@@ -497,6 +497,9 @@ ssize_t readlink(const char *p, char *b, size_t n) {
     int part = 0; uint64_t pstart = 0, psize = 0;
     int r = blk_resolve(p, &part, &pstart, &psize);
     if (r > 0) {
+        /* readlink(path, buf, 0) is EINVAL; n - 1 below would wrap to
+         * SIZE_MAX and memcpy() the device name over the caller's stack. */
+        if (n == 0) { errno = EINVAL; return -1; }
         size_t l = strlen(blk_dev); if (l >= n) l = n - 1;
         memcpy(b, blk_dev, l); b[l] = 0;
         _DBG("READLINK %s → '%s'", p, b);
@@ -530,6 +533,12 @@ int dup(int oldfd) {
 }
 int dup2(int oldfd, int newfd) {
     if (oldfd == newfd) return newfd;
+    /* blk_fds[] has MAX_BLK_FD entries and blk_fd_get() only recognises
+     * slots >= 10 (lower numbers belong to stdio and the program's own
+     * descriptors), so a target outside that window used to be written out
+     * of bounds — silently landing in adjacent globals for 16/17, and
+     * crashing for larger numbers.  Refuse it instead. */
+    if (newfd < 10 || newfd >= MAX_BLK_FD) { errno = EBADF; return -1; }
     BlkFd *bf = blk_fd_get(oldfd);
     if (!bf) { static int (*_d2)(int, int); LOAD(_d2, "dup2"); return _d2(oldfd, newfd); }
     blk_fds[newfd] = *bf;
