@@ -745,14 +745,15 @@ if (e.is_dir) {
              * links where e2fsck expects seven). */
             if (reg_ent(&x, e.path, ino, 1)) { rc = -1; break; }
         } else if (e.is_symlink) {
-            /* ext4 fast symlinks keep up to 60 bytes of target inline in
-             * i_block (no extent tree); longer targets get one data block
-             * with a normal single-extent inode. */
+            /* ext4 fast symlinks keep up to 59 bytes of target inline in
+             * i_block (no extent tree); e2fsprogs treats a target of 60 as
+             * "is invalid" (the kernel's rule is i_size < 60).  Longer
+             * targets get one data block with a normal single-extent inode. */
             size_t tlen = strlen(e.symlink);
             uint32_t ino = alloc_inode(&x);
             if (!ino) { fprintf(stderr, "install: alloc symlink\n"); rc = -1; break; }
             Ext4Inode in;
-            if (tlen <= 60) {
+            if (tlen < 60) {
                 make_inode_ext(&in, entry_mode(&e), e.uid, e.gid,
                                (uint32_t)tlen, 0, NULL, NULL, 0, 1, e.mtime);
                 in.i_flags = 0;             /* fast symlink: i_block is raw */

@@ -225,7 +225,12 @@ static void gpt_build(uint8_t *lba0, uint8_t *hdr, uint8_t *entries,
     MbrEntry *pe = (MbrEntry *)(lba0 + MBR_PART_OFF);
     pe->type = MBR_TYPE_GPT_PROT;
     le32w((uint8_t *)&pe->start_lba, 1);
-    le32w((uint8_t *)&pe->sectors, (uint32_t)(disk_sectors < 0xFFFFFFFFull ? disk_sectors : 0xFFFFFFFFull));
+    /* The protective entry covers [1, disk_sectors-1]: a size of
+     * disk_sectors runs one sector past the end and every GPT tool warns
+     * "PMBR size mismatch will be corrected by write". */
+    le32w((uint8_t *)&pe->sectors,
+          (uint32_t)(disk_sectors <= 0xFFFFFFFFull ? disk_sectors - 1
+                                                   : 0xFFFFFFFFull));
 
     /* Entries @LBA2 — written into their numbered slot (index-1) so that
      * GPT numbering stays stable across deletions. */

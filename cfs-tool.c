@@ -459,7 +459,11 @@ static int create_partitions(CFS *c, int kind, int n, uint64_t disk_sz,
 
     uint64_t total = last - first + 1;                 /* sectors */
     if (total < (uint64_t)n) return -1;
-    uint64_t slice = total / (uint64_t)n;
+    /* Every partition after the first starts on a 1MiB boundary: the equal
+     * slices are rounded down to whole MiB (the last one takes the rest) so
+     * `install -p 2` no longer emits "partition start not 1MB-aligned". */
+    uint64_t slice = (total / (uint64_t)n) & ~(uint64_t)(LIVE_ALIGN / MBR_SECTOR_SIZE - 1);
+    if (slice == 0) return -1;
 
     for (int i = 0; i < n; i++) {
         uint64_t s = first + (uint64_t)i * slice;
@@ -1062,6 +1066,9 @@ int main(int argc, char *argv[]) {
 
             uint64_t usable_end = (disk_sz / MBR_SECTOR_SIZE - GPT_LAST_USABLE_RESERVE)
                                   * MBR_SECTOR_SIZE;
+            /* The tail partitions (ISO, persistent) start here; rounding the
+             * end to a MiB boundary keeps their starts aligned too. */
+            usable_end &= ~(uint64_t)(LIVE_ALIGN - 1);
             uint64_t per = 0;
             if (persist_req) {
                 if (persist_sz == 0) {
@@ -1333,7 +1340,12 @@ int main(int argc, char *argv[]) {
             fprintf(stderr, "partadd: bad start/end (sectors or K/M/G bytes)\n"); return 1;
         }
         if (end < start) { fprintf(stderr, "partadd: end < start\n"); return 1; }
-        uint64_t size = (end - start) + (sm0 ? 512 : 1);   /* end inclusive */
+        /* parse_extent hands back bytes in both modes; the unit of the *end*
+         * decides whether the range is inclusive (sectors) or a byte
+         * boundary (K/M/G, exclusive).  The old code used the start's mode
+         * and added a byte, so the documented `partadd ... 1M 32M` always
+         * failed the alignment check and sector ranges grew by one byte. */
+        uint64_t size = sm1 ? (end - start) + 512 : (end - start);
 
         int boot = 0;
         const char *guid = NULL;

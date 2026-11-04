@@ -21,10 +21,10 @@
 #define EXFAT_EOF       0xFFFFFFFFu
 #define EXFAT_FAT0      0xFFFFFFF8u   /* media descriptor, as in FAT */
 #define EXFAT_FIRST_CLU 2             /* cluster 0 and 1 are reserved */
-/* exFAT's legal cluster-count window: below the floor the volume is FAT
- * territory, above the ceiling ClusterCount (a 32-bit field) cannot say how
- * many clusters there are. */
-#define EXFAT_MIN_CLUSTERS 0xFFF5u
+/* exFAT's legal cluster-count window.  The 0xFFF5 lower bound belongs to
+ * FAT (FAT32 needs at least that many clusters to be FAT32); exFAT itself
+ * has no such floor — exfatprogs formats 8 MiB volumes and this driver reads
+ * them.  Only zero is impossible, and the ceiling is the 32-bit field. */
 #define EXFAT_MAX_CLUSTERS 0xFFFFFFF5u
 /* SectorsPerClusterShift is 0..(25 - BytesPerSectorShift) and a cluster may
  * not exceed 32MB — 65536 sectors at 512 bytes/sector. */
@@ -118,7 +118,7 @@ int cfs_mkfs_exfat_at(CFS *c, uint64_t base_off, uint64_t size) {
     uint32_t fat_len = 0, clu_count = 0;
     for (;;) {
         if (exfat_layout(total_sects, spc, &fat_len, &clu_count) == 0) {
-            if (clu_count < EXFAT_MIN_CLUSTERS) {
+            if (clu_count == 0) {
                 if (spc > 1) { spc >>= 1; continue; }
                 return -1;
             }
