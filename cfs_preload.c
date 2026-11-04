@@ -265,7 +265,20 @@ static void cfs_mkdir_p(const char *mount, const char *prefix) {
 }
 
 __attribute__((destructor)) static void _fini(void) {
-    if (cfs) { cfs_close(cfs); cfs = NULL; }
+    if (cfs) {
+        /* A program can exit with a dirty handle it never closed — most
+         * commonly one that was dup2()ed onto stdout for a shell redirect:
+         * the clone at fd 1 is dirty and exit runs no close(1).  Flush what
+         * is still pending before the container goes away, or the bytes are
+         * silently lost. */
+        for (int i = 3; i < MAX_VFD; i++) {
+            VFile *v = &vfds[i];
+            if (v->active && (v->flags & VFD_DIRTY) && v->path[0])
+                cfs_write(cfs, v->path, v->buf, v->size);
+        }
+        cfs_close(cfs);
+        cfs = NULL;
+    }
 }
 
 /* Lazily create real directories under the mount point.
@@ -365,10 +378,16 @@ int open(const char *p, int flags, ...) {
     /* Can't open a directory for writing */
     if (is_dir && is_wr) { errno = EISDIR; return -1; }
 
-    if (!is_wr || (flags & O_RDWR)) {
-        /* Try to read existing content (dirs and symlinks may fail) */
+    /* A write handle without O_TRUNC keeps the file's contents: `>>` and a
+     * plain O_WRONLY both write in place, and O_APPEND's start offset is the
+     * old size.  Only O_TRUNC discards them.  (Previously only read handles
+     * and O_RDWR loaded the old bytes, so a shell `>>` inside the mount
+     * point silently replaced the file with the appended text.) */
+    if (!(flags & O_TRUNC)) {
         buf = cfs_read_all(cfs, rel, &sz);
         cap = sz;
+    } else {
+        sz = 0;
     }
 
     /* For directories: create a vfd with path only (no data buffer) */
@@ -382,11 +401,13 @@ int open(const char *p, int flags, ...) {
         va_list ap; va_start(ap, flags); mode_t m = va_arg(ap, mode_t); va_end(ap);
         return _o(p, flags, m);
     }
-    else if (!buf && (flags & O_TRUNC)) { sz = 0; cap = 4096; buf = calloc(1, cap); }
-    else if (!buf && is_wr) { sz = 0; cap = 4096; buf = calloc(1, cap); }
+    else if (!buf && is_wr) {
+        /* O_CREAT touched the file above; without it a missing file is
+         * ENOENT rather than a silently created empty one. */
+        if (!is_cr && cfs_stat(cfs, rel, &cs) != 0) { errno = ENOENT; return -1; }
+        sz = 0; cap = 4096; buf = calloc(1, cap);
+    }
     if (!buf) { errno = ENOENT; return -1; }
-
-    if (flags & O_TRUNC) { sz = 0; }
 
     int fd = vfd_alloc();
     if (fd < 0) { free(buf); return -1; }
