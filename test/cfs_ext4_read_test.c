@@ -1252,7 +1252,14 @@ static void judge_with_host_tools(const char *cfs_path, uint64_t base,
     char raw[600], pimg[600], dest[600], log[600];
     path_in_scratch(raw, sizeof(raw), "ext4_alpine_block.img");
     path_in_scratch(pimg, sizeof(pimg), "ext4_alpine_part.img");
-    path_in_scratch(dest, sizeof(dest), "ext4_alpine_rdump");
+    /* A fixed name could still hold files from an earlier run (or another
+     * user's run): debugfs rdump then fails on the first existing file and
+     * the judge compares a half-written tree.  Use a fresh directory. */
+    snprintf(dest, sizeof dest, "%s/ext4_rdump_XXXXXX", scratch_dir());
+    if (!mkdtemp(dest)) {
+        snprintf(dest, sizeof dest, "%s", scratch_path("ext4_alpine_rdump"));
+        mkdir(dest, 0700);
+    }
     path_in_scratch(log, sizeof(log), "ext4_alpine_judge.log");
     char qcfs[700], qraw[700], qpimg[700], qdest[700], qlog[700];
     shq(cfs_path, qcfs, sizeof(qcfs));
@@ -1307,8 +1314,8 @@ static void judge_with_host_tools(const char *cfs_path, uint64_t base,
     }
 
     snprintf(cmd, sizeof(cmd),
-             "rm -rf %s && mkdir -p %s && debugfs -R \"rdump / %s\" %s > %s 2>&1",
-             qdest, qdest, dest, qpimg, qlog);
+             "debugfs -R \"rdump / %s\" %s > %s 2>&1",
+             dest, qpimg, qlog);
     CHECK(run_cmd(cmd), "debugfs rdump");
     if (host_path_exists_dir(dest)) {
         int before = failures;
