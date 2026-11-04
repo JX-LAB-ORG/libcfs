@@ -19,7 +19,30 @@ static inline uint64_t rd64(const uint8_t *p) { return (uint64_t)rd32(p)|((uint6
 static void wr16(uint8_t *p, uint16_t v) { p[0]=v&0xFF;p[1]=v>>8; }
 static void wr32(uint8_t *p, uint32_t v) { p[0]=v&0xFF;p[1]=(v>>8)&0xFF;p[2]=(v>>16)&0xFF;p[3]=v>>24; }
 static void wr64(uint8_t *p, uint64_t v) { wr32(p,(uint32_t)(v&0xFFFFFFFFULL)); wr32(p+4,(uint32_t)(v>>32)); }
-static InodeEntry *lu(CFS *c,const char *path){for(uint32_t i=0;i<c->inode_count;i++)if(c->inodes[i].path&&!strcmp(c->inodes[i].path,path))return &c->inodes[i];return NULL;}
+/* Names are stored without trailing slashes: "d/" and "d" name the same
+ * entry, as they do on a real filesystem.  Without this, mkdir("d/") stored
+ * an entry literally called "d/", ls("d/") produced a bogus empty child and
+ * unlink("d/") failed to see "d/x" as its child, so a non-empty directory
+ * could be removed and its contents orphaned.  Root ("/") keeps its slash. */
+static const char *norm_path(const char *p, char *buf, size_t n) {
+    size_t l = strlen(p);
+    while (l > 1 && p[l - 1] == '/') l--;
+    if (l == strlen(p)) return p;
+    if (l >= n) return p;              /* leave the original for its own checks */
+    memcpy(buf, p, l);
+    buf[l] = 0;
+    return buf;
+}
+
+static InodeEntry *lu_path(CFS *c, const char *path) {
+    char nb[1024];
+    const char *p = norm_path(path, nb, sizeof nb);
+    for (uint32_t i = 0; i < c->inode_count; i++)
+        if (c->inodes[i].path && !strcmp(c->inodes[i].path, p))
+            return &c->inodes[i];
+    return NULL;
+}
+#define lu(c, path) lu_path((c), (path))
 
 /* ── Opt-in block I/O trace (CFS_BLOCK_TRACE) ─────────────────────
  * A guest that cannot mount root is a question about the reads it issued:
@@ -1005,6 +1028,12 @@ CFS *cfs_open(const char *path, int flags) {
         memcpy(e->path, p, e->raw.path_len);
         e->path[e->raw.path_len] = 0;
         p += e->raw.path_len;
+        /* @store is the backing data every reference resolves through.  A
+         * container that marks it DEDUP would make dedup_read() call
+         * cfs_read("@store") and recurse into itself forever; refuse the
+         * image instead. */
+        if (e->raw.mode == CFS_MODE_DEDUP &&
+            !strcmp(e->path, CFS_STORE_PATH)) goto fail;
         /* Reserved entries (@block, @store) are internal: they are not
          * user files and would double-count merged bytes.  The store's own
          * blocks are still the bytes the DEDUP files read, so they are part
@@ -1208,16 +1237,35 @@ void *cfs_read_all(CFS *c,const char *path,size_t *out){
      * the comparison was a use-after-free whose visible symptom was a file
      * that had just been written "failing to read back". */
     size_t need = e->raw.orig_size;
-    void *b = malloc(need ? need : 1);
+    /* Only the bytes backed by blocks carry data; everything after them is
+     * a hole.  Reading just that extent (and getting the zeros from calloc)
+     * keeps a hostile inode that claims 2^63 bytes from turning into a
+     * memset of the same size — a 1 KB container could otherwise make any
+     * reader (cat, unpack, the preload mount) allocate and touch gigabytes.
+     * A DEDUP inode's blocks hold its reference table, not its logical
+     * bytes, so its extent is the claimed size. */
+    uint64_t real = need;
+    if (e->raw.mode == CFS_MODE_FILE || e->raw.mode == CFS_MODE_SYMLINK) {
+        real = 0;
+        for (uint32_t i = 0; i < e->raw.block_count; i++)
+            real += e->raw.blocks[i].orig_size;
+        if (real > need) real = need;
+    }
+    void *b = calloc(1, need ? need : 1);
     if (!b) return NULL;
     if (need == 0) { if (out) *out = 0; return b; }
-    if (cfs_read(c, path, b, need, 0) != (ssize_t)need) { free(b); return NULL; }
+    if (real && cfs_read(c, path, b, (size_t)real, 0) != (ssize_t)real) {
+        free(b);
+        return NULL;
+    }
     if (out) *out = need;
     return b;
 }
 
 int cfs_ls(CFS *c,const char *dir,CfsDirEntry *ents,int max){
     if(!c||!dir||!ents||max<=0)return 0;
+    char nb[1024];
+    dir = norm_path(dir, nb, sizeof nb);
     size_t dl=strlen(dir);int n=0;
     /* Strip trailing slash for consistency */
     if(dl>0&&dir[dl-1]=='/')dl--;
@@ -1253,6 +1301,8 @@ void cfs_stats(CFS *c,CfsStats *out){if(c&&out)*out=c->st;}
    ═══════════════════════════════════════════════════════════════════ */
 int cfs_write(CFS *c, const char *path, const void *buf, size_t size) {
     if (!c || !(c->flags & CFS_RDWR) || !path) return -1;
+    char nb[1024];
+    path = norm_path(path, nb, sizeof nb);
     /* Crash window (a): nothing of this write has reached the file yet. */
     cfs_crash_stage("before-data");
     if (size == 0) {
@@ -1458,6 +1508,8 @@ int cfs_pack(CFS *c, const char *cfs_path, const char *local_path) {
    ═══════════════════════════════════════════════════════════════════ */
 int cfs_mkdir(CFS *c, const char *path) {
     if (!c || !(c->flags & CFS_RDWR) || !path || !*path) return -1;
+    char nb[1024];
+    path = norm_path(path, nb, sizeof nb);
     /* Check for existing entry (file or dir) */
     if (lu(c, path)) { errno = EEXIST; return -1; }
 
@@ -1485,6 +1537,8 @@ int cfs_mkdir(CFS *c, const char *path) {
    ═══════════════════════════════════════════════════════════════════ */
 int cfs_unlink(CFS *c, const char *path) {
     if (!c || !(c->flags & CFS_RDWR) || !path) return -1;
+    char nb[1024];
+    path = norm_path(path, nb, sizeof nb);
 
     for (uint32_t i = 0; i < c->inode_count; i++) {
         if (c->inodes[i].path && !strcmp(c->inodes[i].path, path)) {
@@ -1592,6 +1646,24 @@ int cfs_truncate(CFS *c, const char *path, uint64_t size) {
         e->raw.mtime       = (uint64_t)time(NULL);
         inode_clear_blocks(e);
         return cfs_sync(c);
+    }
+
+    /* Growing a multi-block file only moves the end: the read path returns
+     * the hole as zeros, so no block changes.  (The truncation code below
+     * treats the leftover `rem` as a within-block length; on growth that
+     * value is the number of bytes past the old end, and recompressing the
+     * last block down to it silently threw its tail away.)  Single-block and
+     * empty files go through the decompress/extend path just below, which
+     * materialises the zeros. */
+    if (e->raw.block_count >= 2) {
+        uint64_t old_total = 0;
+        for (uint32_t b = 0; b < e->raw.block_count; b++)
+            old_total += e->raw.blocks[b].orig_size;
+        if (size >= old_total) {
+            e->raw.orig_size = size;
+            e->raw.mtime = (uint64_t)time(NULL);
+            return cfs_sync(c);
+        }
     }
 
     /* For single-block files, decompress → truncate/extend → recompress */
@@ -1729,6 +1801,8 @@ ssize_t cfs_readlink(CFS *c, const char *path, char *buf, size_t bufsiz) {
    ═══════════════════════════════════════════════════════════════════ */
 int cfs_rename(CFS *c, const char *oldpath, const char *newpath) {
     if (!c || !(c->flags & CFS_RDWR) || !oldpath || !newpath) return -1;
+    char nb[1024];
+    newpath = norm_path(newpath, nb, sizeof nb);
     InodeEntry *e = lu(c, oldpath);
     if (!e) { errno = ENOENT; return -1; }
     if (lu(c, newpath)) { errno = EEXIST; return -1; }
@@ -2780,7 +2854,21 @@ int cfs_block_resize(CFS *c, uint64_t size) {
      * told the caller the device had shrunk when it had not. */
     if(size < e->raw.orig_size) { errno = EINVAL; return -1; }
     /* Just extend the declared size — don't clear data blocks */
-    if(size > e->raw.orig_size) e->raw.orig_size = size;
+    if(size > e->raw.orig_size) {
+        /* A merged @block keeps its length in the reference table as well as
+         * the inode.  Updating only the inode made every read of the new tail
+         * fail (dedup_read stops where the table stops) although the plain
+         * path zero-fills it, so a guest saw an I/O error on a disk it had
+         * just enlarged. */
+        if (e->raw.mode == CFS_MODE_DEDUP) {
+            if (dt_load(c, e) != 0) return -1;
+            c->dt.logical_size = size;
+            c->dt_dirty = 1;
+            e = lu(c, BLOCK_PATH);      /* dt_load may have realloced */
+            if (!e) return -1;
+        }
+        e->raw.orig_size = size;
+    }
     return cfs_sync(c);
 }
 
@@ -2900,6 +2988,9 @@ static int dedup_pend_gate(CFS *c, uint64_t store_off, size_t len) {
 
 static ssize_t dedup_read(CFS *c, InodeEntry *e, void *buf, size_t size, off_t offset) {
     if (size == 0) return 0;
+    /* Belt and braces for a container opened before the check in cfs_open()
+     * (or built through the API): the store cannot be a reference table. */
+    if (e->path && !strcmp(e->path, CFS_STORE_PATH)) { errno = EIO; return -1; }
     if (offset < 0 || (uint64_t)offset >= e->raw.orig_size) return 0;
     /* A read returns everything already written, including bytes the merge
      * layer is still holding: flush first rather than letting the per-
@@ -2935,10 +3026,6 @@ static ssize_t dedup_read(CFS *c, InodeEntry *e, void *buf, size_t size, off_t o
         if (dedup_pend_gate(c, r->store + within, nl) != 0) return -1;
         { ssize_t _rr = cfs_read(c, CFS_STORE_PATH, (uint8_t*)buf + total, nl,
                      (off_t)(r->store + within));
-          if (_rr != (ssize_t)nl)
-              fprintf(stderr, "DBG store read off=%llu nl=%zu rc=%zd pend_n=%zu pend_off=%llu\n",
-                      (unsigned long long)(r->store + within), nl, _rr, c->pend_n,
-                      (unsigned long long)c->pend_off);
           if (_rr != (ssize_t)nl)
             return total > 0 ? (ssize_t)total : -1; }
         /* A reference walked in full is one stored feature; its bytes are in
@@ -3493,7 +3580,25 @@ rollback:
      * they cost a little space until GC reclaims them and cannot corrupt
      * anything; the feature index entries for them stay valid too, because
      * those bytes do reach the store. */
-    if (snap) { memcpy(c->dt.v, snap, snap_n * sizeof *snap); free(snap); }
+    if (snap) {
+        /* dedup_table_put() compacts through a fresh allocation whose size
+         * can be smaller than the table was before the write; restoring the
+         * snapshot into it would run off the end.  Make room first. */
+        if (c->dt.cap < snap_n) {
+            CfsRef *p = realloc(c->dt.v, snap_n * sizeof *p);
+            if (!p) {
+                /* No room to restore: leave the partially updated table as
+                 * it is rather than writing past the allocation.  The write
+                 * already failed; the table stays internally consistent. */
+                free(snap);
+                return -1;
+            }
+            c->dt.v = p;
+            c->dt.cap = snap_n;
+        }
+        memcpy(c->dt.v, snap, snap_n * sizeof *snap);
+        free(snap);
+    }
     c->dt.n = snap_n;
     c->dt.logical_size = snap_ls;
     return -1;

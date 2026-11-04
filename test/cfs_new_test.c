@@ -80,6 +80,52 @@ int main(void) {
     free(rb);
     cfs_close(c);
 
+    /* Growing a multi-block file past its end keeps every block's bytes;
+     * only the new tail is a hole.  The truncation code used to treat the
+     * bytes past the old end as a within-block length and recompress the
+     * last block down to it (silent tail loss). */
+    fprintf(stderr, "\n=== Grow past the end ===\n");
+    {
+        size_t big = (size_t)CFS_BLOCK_SPLIT + 4096;
+        uint8_t *pat = malloc(big);
+        T(pat != NULL, "alloc multi-block pattern");
+        if (pat) {
+            for (size_t i = 0; i < big; i++) pat[i] = (uint8_t)(i * 7 + 13);
+            CFS *gc = cfs_create(scratch_path("test_grow.cfs"));
+            T(gc != NULL, "create grow container");
+            T(cfs_add_file(gc, "big.bin", pat, big) == 0, "add multi-block file");
+            T(cfs_finalise(gc) == 0, "finalise grow");
+            cfs_close(gc);
+            gc = cfs_open(scratch_path("test_grow.cfs"), CFS_RDWR);
+            T(gc != NULL, "reopen grow");
+            T(cfs_truncate(gc, "big.bin", (uint64_t)big + 1) == 0,
+              "grow by one byte");
+            uint8_t tail[16];
+            size_t at = (size_t)CFS_BLOCK_SPLIT + 100;
+            T(cfs_read(gc, "big.bin", tail, sizeof tail, (off_t)at) ==
+                  (ssize_t)sizeof tail && !memcmp(tail, pat + at, sizeof tail),
+              "the last block survives the grow");
+            cfs_close(gc);
+            free(pat);
+        }
+    }
+
+    /* Trailing slashes name the same entry (and never a bogus one). */
+    fprintf(stderr, "\n=== Trailing slashes ===\n");
+    c = cfs_create(scratch_path("test_slash.cfs"));
+    T(c != NULL, "create");
+    T(cfs_mkdir(c, "d/") == 0, "mkdir d/");
+    T(cfs_add_file(c, "d/x", "x", 1) == 0, "add d/x");
+    errno = 0;
+    T(cfs_unlink(c, "d/") == -1 && errno == ENOTEMPTY,
+      "unlink d/ sees d/x and is ENOTEMPTY");
+    CfsDirEntry de[4];
+    T(cfs_ls(c, "d/", de, 4) == 1 && !strcmp(de[0].name, "x"),
+      "ls d/ names exactly x");
+    T(cfs_stat(c, "d/", &st) == 0 && st.mode == CFS_MODE_DIR,
+      "stat d/ is the directory");
+    cfs_close(c);
+
     /* ──────────── rename ────────────────────────────────────── */
     fprintf(stderr, "\n=== Rename ===\n");
     c = cfs_create(scratch_path("test_ren.cfs"));

@@ -127,6 +127,15 @@ int main(void) {
         T(cfs_block_read(c, got, ASZ, 0) == (ssize_t)ASZ && !memcmp(got, disk, ASZ),
           "@block reads back with the write applied");
         free(got); free(disk);
+
+        /* Growing the merged device has to move the reference table's
+         * logical end as well as the inode; a read of the new tail used to
+         * come back as an I/O error. */
+        T(cfs_block_resize(c, ASZ * 2) == 0, "block_resize after merge");
+        uint8_t z[16];
+        T(cfs_block_read(c, z, sizeof z, (off_t)ASZ + 4096) ==
+              (ssize_t)sizeof z, "the grown tail reads");
+        T(z[0] == 0 && z[15] == 0, "the grown tail is zeros");
     }
 
     /* ── the physical quota, through the merge layer's append path ──
