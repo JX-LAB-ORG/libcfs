@@ -247,6 +247,14 @@ int     cfs_mkfs_swap_at(CFS *cfs, uint64_t base_off, uint64_t size);
  * (base, size). */
 #include "cfs_exfat_fs.h"
 
+/* ─── ext2/3/4 reader ──────────────────────────────────────────
+ * Read an ext4 (or ext2/ext3) filesystem inside a device range: superblock
+ * and group descriptor validation, extents and classic block maps,
+ * directories, symlinks and file data.  Included next to the formatter and
+ * installer, so a caller that can write an ext4 partition can also inspect
+ * one — including a disk produced by the host's mke2fs. */
+#include "cfs_ext4_fs.h"
+
 /* ─── Stats ────────────────────────────────────────────────── */
 typedef struct {
     uint64_t total_orig_size;

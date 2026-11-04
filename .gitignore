@@ -13,6 +13,7 @@ test/cfs_iso_rr_test
 test/cfs_el_torito_test
 test/cfs_fat_test
 test/cfs_exfat_test
+test/cfs_ext4_read_test
 test/cfs_part_test
 test/vblk_probe
 cpenc.c
