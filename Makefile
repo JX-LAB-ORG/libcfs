@@ -80,8 +80,8 @@ cfs_path.o: cfs_path.c cfs_path.h
 cfs_preload.so: cfs_preload.c cfs_path.o cfs.o cfs_flash.o cfs_dedup.o ../libcpool/cpenc.o ../libcpool/bwt.o
 	cc $(CFLAGS) -fPIC cfs_preload.c cfs_path.o cfs.o cfs_flash.o cfs_dedup.o ../libcpool/cpenc.o ../libcpool/bwt.o -shared -ldl -lm -o cfs_preload.so
 
-cfs-tool: cfs-tool.c cfs.o cfs_flash.o cfs_part.o cfs_dedup.o cfs_verify.o cfs_mkfs_fat32.o cfs_mkfs_exfat.o cfs_mkfs_ext4.c cfs_mkfs_swap.c cfs_ext4_install.o cfs_iso9660.o ../libcpool/cpenc.o ../libcpool/bwt.o
-	cc $(CFLAGS) cfs-tool.c cfs.o cfs_flash.o cfs_part.o cfs_dedup.o cfs_verify.o cfs_mkfs_fat32.o cfs_mkfs_exfat.o cfs_mkfs_ext4.c cfs_mkfs_swap.c cfs_ext4_install.o cfs_iso9660.o ../libcpool/cpenc.o ../libcpool/bwt.o -lm -o cfs-tool
+cfs-tool: cfs-tool.c cfs.o cfs_flash.o cfs_part.o cfs_dedup.o cfs_verify.o cfs_mkfs_fat32.o cfs_fat.o cfs_mkfs_exfat.o cfs_mkfs_ext4.c cfs_mkfs_swap.c cfs_ext4_install.o cfs_iso9660.o ../libcpool/cpenc.o ../libcpool/bwt.o
+	cc $(CFLAGS) cfs-tool.c cfs.o cfs_flash.o cfs_part.o cfs_dedup.o cfs_verify.o cfs_mkfs_fat32.o cfs_fat.o cfs_mkfs_exfat.o cfs_mkfs_ext4.c cfs_mkfs_swap.c cfs_ext4_install.o cfs_iso9660.o ../libcpool/cpenc.o ../libcpool/bwt.o -lm -o cfs-tool
 
 cfs_block_hook.so: cfs_block_hook.c cfs.o cfs_flash.o cfs_part.o cfs_dedup.o ../libcpool/cpenc.o ../libcpool/bwt.o
 	cc $(CFLAGS) -fPIC cfs_block_hook.c cfs.o cfs_flash.o cfs_part.o cfs_dedup.o ../libcpool/cpenc.o ../libcpool/bwt.o -shared -ldl -lm -o cfs_block_hook.so

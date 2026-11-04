@@ -184,11 +184,14 @@ The `--live` layout is:
 | 2 | empty ext4, only with `--persistent <size>` | Linux filesystem | — |
 
 The `--uefi` layout puts an EFI system partition first (FAT, type 0xEF, GPT
-EFI GUID) and writes the ISO's El Torito EFI image into it verbatim — that
-image is the firmware's loader (Alpine's holds `EFI/BOOT/BOOTX64.EFI`).  The
-ESP is 32MiB by default (`--esp` overrides it, never below the image size),
-and the system partition takes the rest unless `--root` gives a size, in
-which case the remaining space is left unallocated.
+EFI GUID).  The ESP is a fresh FAT32 volume holding the files from the ISO's
+El Torito EFI image (Alpine's holds `EFI/BOOT/BOOTX64.EFI`, the GRUB the
+firmware loads) — the same thing an installer does, so the ESP can be any
+size and take more loaders later.  `--esp-raw` writes the image verbatim
+instead, and an ESP below the FAT32 minimum (33MiB) falls back to that.  The
+ESP is 64MiB by default (`--esp` overrides it) and the system partition takes
+the rest unless `--root` gives a size, in which case the remaining space is
+left unallocated.
 
 Partitions start on 1MiB boundaries and the system partition ends before the
 backup GPT; the `--persistent` and `--root` sizes are rounded up to a whole

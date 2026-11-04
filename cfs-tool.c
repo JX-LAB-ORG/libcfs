@@ -242,6 +242,81 @@ static int flash_program(CfsFlash *f, uint64_t off, const uint8_t *buf,
     return 0;
 }
 
+/* ── ESP from the El Torito EFI image ────────────────────────────
+ * The EFI entry is a small FAT volume carrying the firmware's loader.  A real
+ * installer creates an ESP and copies those files into it, so the ESP can be
+ * any size and hold more than the image did; copying the image bytes leaves a
+ * volume sized by the ISO.  This reads the image with cfs_fat (FAT12 is
+ * read-only, which is all this needs) and writes the tree into a fresh FAT32
+ * volume of the requested size.  Returns 0 on success; on failure the image
+ * bytes are already at the partition start, which is the fallback layout. */
+typedef struct {
+    char     path[768];
+    uint8_t  is_dir;
+    uint8_t *data;
+    size_t   len;
+} EspEnt;
+
+static int esp_walk(CfsFat *f, const char *dir, EspEnt **arr, int *n, int *cap) {
+    CfsFatEntry ents[128];
+    int k = cfs_fat_ls(f, dir, ents, 128);
+    if (k < 0) return -1;
+    for (int i = 0; i < k; i++) {
+        if (!strcmp(ents[i].name, ".") || !strcmp(ents[i].name, "..")) continue;
+        char p[768];
+        snprintf(p, sizeof p, "%s/%s", dir, ents[i].name);
+        if (*n == *cap) {
+            int nc = *cap ? *cap * 2 : 32;
+            EspEnt *na = realloc(*arr, (size_t)nc * sizeof(*na));
+            if (!na) return -1;
+            *arr = na; *cap = nc;
+        }
+        EspEnt *e = &(*arr)[(*n)++];
+        memset(e, 0, sizeof(*e));
+        snprintf(e->path, sizeof e->path, "%s", p);
+        e->is_dir = ents[i].is_dir;
+        if (e->is_dir) {
+            if (esp_walk(f, p, arr, n, cap) != 0) return -1;
+        } else {
+            size_t sz = (size_t)ents[i].size, got = 0;
+            e->data = malloc(sz ? sz : 1);
+            if (!e->data) return -1;
+            if (cfs_fat_read_file(f, p, e->data, sz, &got) != 0 || got != sz) return -1;
+            e->len = sz;
+        }
+    }
+    return 0;
+}
+
+static int esp_build_from_image(CFS *c, const uint8_t *img, size_t len,
+                                uint64_t base, uint64_t size) {
+    /* Stage the image where the ESP will be so the driver can read it. */
+    if (cfs_block_write(c, img, len, (off_t)base) != 0) return -1;
+    CfsFat *r = cfs_fat_open(c, base, len, 0);
+    if (!r) return -1;
+    EspEnt *ents = NULL;
+    int n = 0, cap = 0;
+    int rc = esp_walk(r, "", &ents, &n, &cap);
+    cfs_fat_close(r);
+    if (rc != 0 || n == 0) { rc = -1; goto out; }
+
+    if (cfs_mkfs_fat32_at(c, base, size) != 0) { rc = -1; goto out; }
+    CfsFat *w = cfs_fat_open(c, base, size, 1);
+    if (!w) { rc = -1; goto out; }
+    rc = 0;
+    for (int i = 0; i < n && rc == 0; i++) {
+        int r2 = ents[i].is_dir
+                 ? cfs_fat_mkdir(w, ents[i].path)
+                 : cfs_fat_write_file(w, ents[i].path, ents[i].data, ents[i].len);
+        if (r2 != 0) rc = -1;
+    }
+    if (cfs_fat_close(w) != 0) rc = -1;
+out:
+    for (int i = 0; i < n; i++) free(ents[i].data);
+    free(ents);
+    return rc;
+}
+
 /* ── install layouts ──────────────────────────────────────────── */
 #define LIVE_ALIGN (1ULL << 20)
 /* Smallest system partition live_layout accepts: below this the ext4 image
@@ -256,10 +331,11 @@ static void install_usage(const char *prog) {
         "       %s install <iso> <size> <out.cfs> --bare [--raw]\n"
         "  size:  disk size, e.g. 1G (the ISO must fit)\n"
         "  --uefi: make the disk UEFI-bootable: an EFI system partition\n"
-        "          first (FAT, type 0xEF, GPT EFI GUID), holding the ISO's\n"
-        "          El Torito EFI image verbatim; the system partition then\n"
-        "          holds the ISO tree.  --esp <size> overrides the 32MB\n"
-        "          default; the ESP is never smaller than the image.\n"
+        "          first (FAT32, type 0xEF, GPT EFI GUID) holding the files\n"
+        "          from the ISO's El Torito EFI image; the system partition\n"
+        "          then holds the ISO tree.  --esp <size> overrides the 64MB\n"
+        "          default; --esp-raw writes the EFI image verbatim instead\n"
+        "          of building a FAT32 ESP from its files.\n"
         "          --uefi --live marks the system partition read-only.\n"
         "  --live: live-media layout, GPT by default:\n"
         "          partition 1 = system, ext4 with the ISO tree, marked\n"
@@ -826,12 +902,13 @@ int main(int argc, char *argv[]) {
         const char *iso_path = argv[2], *size_str = argv[3], *out = argv[4];
         int part = 0, part_req = 0, gpt = 0, raw = 0;
         int live = 0, bare = 0, mbr = 0, persist_req = 0;
-        int uefi = 0, esp_req = 0, root_req = 0;
+        int uefi = 0, esp_req = 0, root_req = 0, esp_raw = 0;
         uint64_t persist_sz = 0, esp_sz = 0, root_sz = 0;
         for (int i = 5; i < argc; i++) {
             if (!strcmp(argv[i], "-p") && i + 1 < argc) { part = atoi(argv[++i]); part_req = 1; }
             else if (!strcmp(argv[i], "--live")) live = 1;
             else if (!strcmp(argv[i], "--uefi")) uefi = 1;
+            else if (!strcmp(argv[i], "--esp-raw")) esp_raw = 1;
             else if (!strcmp(argv[i], "--root")) {
                 if (i + 1 >= argc) { fprintf(stderr, "install: --root needs a size\n"); return 1; }
                 if (parse_flash_size(argv[++i], &root_sz) != 0) {
@@ -946,7 +1023,9 @@ int main(int argc, char *argv[]) {
             }
             iso9660_close(bfs);            /* efi_img points into `iso`, still ours */
 
-            uint64_t want = esp_req ? esp_sz : (32ULL << 20);
+            /* 64MiB by default: a FAT32 ESP needs at least 33MiB, and this
+             * leaves room for a second loader later. */
+            uint64_t want = esp_req ? esp_sz : (64ULL << 20);
             uint64_t need = (efi_len + LIVE_ALIGN - 1) & ~(LIVE_ALIGN - 1);
             if (want < need) want = need;
             esp_len = (want + LIVE_ALIGN - 1) & ~(LIVE_ALIGN - 1);
@@ -1092,12 +1171,25 @@ int main(int argc, char *argv[]) {
 
         rc = cfs_mkfs_ext4_install(c, base, fsize, iso, (size_t)isz);
         if (rc == 0 && uefi) {
-            /* "Burn" the ISO's EFI image into the ESP the way a real install
-             * does: the image is a complete FAT volume, so writing its bytes
-             * at the partition start is a valid ESP. */
-            if (cfs_block_write(c, efi_img, efi_len, (off_t)esp_start) != 0) {
-                fprintf(stderr, "install: writing the EFI image into the ESP failed\n");
-                rc = -1;
+            /* Preferred: a real FAT32 ESP holding the image's files (the way
+             * an installer does it).  A volume below the FAT32 minimum, or an
+             * image we cannot parse, falls back to writing the ISO's EFI
+             * image verbatim — that image is itself a valid FAT volume, so
+             * the ESP still boots. */
+            int built = 0;
+            if (!esp_raw && esp_len >= (33ULL << 20))
+                built = esp_build_from_image(c, efi_img, efi_len, esp_start, esp_len) == 0;
+            if (built) {
+                printf("cfs: ESP %llu MB, FAT32, populated from the ISO's EFI image\n",
+                       (unsigned long long)(esp_len >> 20));
+            } else {
+                if (cfs_block_write(c, efi_img, efi_len, (off_t)esp_start) != 0) {
+                    fprintf(stderr, "install: writing the EFI image into the ESP failed\n");
+                    rc = -1;
+                } else {
+                    printf("cfs: ESP %llu MB holding the ISO's EFI image verbatim\n",
+                           (unsigned long long)(esp_len >> 20));
+                }
             }
         }
         if (rc == 0 && persist_req) {
