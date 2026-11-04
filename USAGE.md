@@ -24,7 +24,7 @@ the container's blocks are CPEnc streams and the codec objects are shared.
 Check what you have:
 
 ```sh
-./cfs-tool --version      # cfs-tool 0.1.0 (container format 3, block codec 7)
+./cfs-tool --version      # cfs-tool 0.1.0 (container format 3, block codec 8)
 ```
 
 Container format 3 adds a second superblock slot (crash consistency); format 2
@@ -71,7 +71,7 @@ data in a disk (section 4) — a real filesystem inside the container has them.
 
 ### Deduplication is not a command
 
-Every write path — `pack`, `write`, the FUSE mount, the hook — runs
+Every write path — `pack`, `install`, the FUSE mount, the hook — runs
 content-defined chunking (average 4KB, minimum 1KB) and merges identical
 chunks. 50 copies of the same 1MB file occupy one copy. Nothing needs to be
 scheduled, and `cfs-tool dedup` exists only to merge containers written by
@@ -136,9 +136,15 @@ storage request):
 ```
 
 `-p <n>` formats inside partition *n*; `-g` builds a GPT instead of an MBR.
-`--disk ssd|hdd|usb|sd` only declares the drive identity — it is what
-`blkid`/`file` and partitioning software use to decide alignment and
-trim behaviour, and it changes nothing about how the bytes are stored.
+`--disk ssd|hdd|usb|sd` only declares the drive identity.  It is stored in
+the container's superblock, not in the exported image (blkid/file cannot see
+it); the block hook mirrors it in the synthetic
+/sys/block/<dev>/{queue/rotational,removable,size} and libblkid reads the
+synthetic device.  It changes nothing about how the bytes are stored.
+
+The filesystems can also be read back through the library: `cfs_fat`
+(FAT32 read/write), `cfs_exfat_fs` (exFAT read/write) and `cfs_ext4_fs`
+(ext2/3/4 read) take a `(base, size)` range and do not need a mount.
 
 The produced container is a **real disk image**, so the usual tools work on
 it once it is exported:
@@ -206,9 +212,11 @@ Partitions start on 1MiB boundaries and the system partition ends before the
 backup GPT; the `--persistent` and `--root` sizes are rounded up to a whole
 MiB.  `--mbr`
 replaces GPT with MBR; MBR has no read-only attribute,
-so the system partition is not marked read-only (the command warns).  No
-bootloader (El Torito, GRUB, extlinux) is written: the result is a real disk,
-but making it boot is a separate step.
+so the system partition is not marked read-only (the command warns).  For
+`--live` no bootloader (El Torito, GRUB, extlinux) is written: the result is
+a real disk, but making it boot is a separate step.  `--uefi` does make the
+disk bootable: it builds the ESP from the ISO's El Torito EFI image, and
+`--iso-part` adds the ISO image itself so the stock loader finds its root.
 
 `-p <n>` creates *n* equal Linux (0x83) partitions and installs into
 partition *n*.  `--bare` keeps the old behaviour of formatting the whole

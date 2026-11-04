@@ -48,10 +48,12 @@
   file offset, so a consumer can `mmap()` the medium into its own address
   space (XIP). Media created with `--xip` make `cfs_compact` refuse the
   container, because the extent's offset is part of the contract.
-- **Formatters, written from scratch**: ext4 / FAT32 / exFAT / swap. They write
-  the on-disk structures directly — no external tools, no mounting. An ISO9660
-  reader and an ext4 installer let you install a bootable root filesystem from
-  an ISO.
+- **Formatters and readers, written from scratch**: ext4 / FAT32 / exFAT /
+  swap. They write the on-disk structures directly — no external tools, no
+  mounting — and matching readers/writers read them back: FAT32 read/write
+  (`cfs_fat`), exFAT read/write (`cfs_exfat_fs`), ext2/3/4 read
+  (`cfs_ext4_fs`). An ISO9660 reader and an ext4 installer let you install a
+  bootable root filesystem from an ISO.
 - **Deduplication on the write path**: a file of 1KB or more is chunked with
   content-defined boundaries (~4KB average) and only unseen chunks enter
   `@store`; the file becomes a `(logical, length, store_offset)` reference
@@ -167,9 +169,9 @@ LD_PRELOAD=./cfs_block_hook.so CFS_BLOCK_FILE=disk.cfs CFS_BLOCK_DEV=/dev/vda \
 ./cfs-tool cat disk.cfs @block > disk.img && losetup -f --show disk.img
 ```
 
-`./cfs-tool mount disk.cfs /mnt` is a convenience wrapper for the second: it
-`chdir`s to the mount point and spawns a shell that already has `LD_PRELOAD`
-set.
+`./cfs-tool mount disk.cfs /mnt` is a convenience wrapper for the *file*
+hook below (not the block hook): it `chdir`s to the mount point and spawns a
+shell with `LD_PRELOAD=cfs_preload.so` set.
 
 The preload **file** hook (`cfs_preload.so`) serves whole-file reads and
 writes through `open`/`read`/`write`/`close` inside one process.  Shell
@@ -249,7 +251,7 @@ are all documented in that header. An older reader meeting an unknown mode
 ## Testing
 
 ```sh
-make test       # 13 suites
+make test       # 24 test programs (22 report "0 failures")
 make test-flash # builds the flash-medium suite (run it on a test host)
 make stress     # random writes / block-limit fallback / partition loops
 make testall    # test + cfs-tool smoke test + ext4/exfat fsck acceptance + block hook test
@@ -274,6 +276,7 @@ requires an external tool.
 | `cfs_dedup.[ch]` | reference-table codec, CDC, feature index |
 | `cfs_mkfs_{ext4,fat32,exfat,swap}.c` | the formatters |
 | `cfs_ext4_install.c` / `cfs_iso9660.c` | ISO install |
+| `cfs_fat.c` / `cfs_exfat_fs.c` / `cfs_ext4_fs.c` | filesystem readers/writers on a device range |
 | `cfs_part.c` | MBR/GPT |
 | `cfs_block_hook.c` | LD_PRELOAD block device |
 | `cfs_preload.c` / `cfs-fuse.c` | file-level mounts |
