@@ -1303,6 +1303,13 @@ int cfs_write(CFS *c, const char *path, const void *buf, size_t size) {
     if (!c || !(c->flags & CFS_RDWR) || !path) return -1;
     char nb[1024];
     path = norm_path(path, nb, sizeof nb);
+    /* A directory is not a file: writing through one converted its entry to
+     * a file and orphaned every child (the CLI cannot reach it, but the
+     * library could). */
+    {
+        InodeEntry *ex = lu(c, path);
+        if (ex && ex->raw.mode == CFS_MODE_DIR) { errno = EISDIR; return -1; }
+    }
     /* Crash window (a): nothing of this write has reached the file yet. */
     cfs_crash_stage("before-data");
     if (size == 0) {

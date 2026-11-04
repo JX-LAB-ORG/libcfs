@@ -659,12 +659,16 @@ int close(int fd) {
         LOAD(_c, "close");
         return _c(fd);
     }
-    /* Flush dirty writes to cfs */
-    if ((v->flags & VFD_DIRTY) && v->path[0])
-        cfs_write(cfs, v->path, v->buf, v->size);
+    /* Flush dirty writes to cfs.  A failed write (ENOSPC when the container
+     * is full) must surface as a failed close, not as a silent loss: the
+     * caller's data never reached the container. */
+    int rc = 0;
+    if ((v->flags & VFD_DIRTY) && v->path[0]) {
+        if (cfs_write(cfs, v->path, v->buf, v->size) != 0) rc = -1;
+    }
     if (v->owner) free(v->buf);
     memset(v, 0, sizeof(*v));
-    return 0;
+    return rc;
 }
 
 
