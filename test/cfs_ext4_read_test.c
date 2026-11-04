@@ -226,6 +226,18 @@ static void check_dir_listing(CfsExt4 *fs, ExpEntry *exp, int n,
         }
         CHECK(found, "%s: unexpected entry '%s'", dir, de[j].name);
     }
+
+    /* The count and the "no stranger" pass above still accept a duplicate
+     * plus a missing entry; check every expected child was named. */
+    for (int i = 0; i < n; i++) {
+        if (!strcmp(exp[i].path, dir)) continue;
+        split_path(exp[i].path, parent, sizeof(parent), base, sizeof(base));
+        if (strcmp(parent, dir)) continue;
+        int seen = 0;
+        for (int j = 0; j < got; j++)
+            if (!strcmp(de[j].name, base)) { seen = 1; break; }
+        CHECK(seen, "%s: missing entry '%s'", dir, base);
+    }
     free(de);
 }
 
@@ -566,13 +578,14 @@ static void test_host_ext4(void) {
         return;
     }
 
-    char img[600], cfs[600], src1[600], src2[600], src3[600];
+    char img[600], cfs[600], src1[600], src2[600], src3[600], src4[600];
     char script[600], log[600], out[600];
     path_in_scratch(img, sizeof(img), "ext4_host.img");
     path_in_scratch(cfs, sizeof(cfs), "ext4_host.cfs");
     path_in_scratch(src1, sizeof(src1), "ext4_src100k.bin");
     path_in_scratch(src2, sizeof(src2), "ext4_src1m.bin");
     path_in_scratch(src3, sizeof(src3), "ext4_src1k.bin");
+    path_in_scratch(src4, sizeof(src4), "ext4_src_ea.bin");
     path_in_scratch(script, sizeof(script), "ext4_host.dbg");
     path_in_scratch(log, sizeof(log), "ext4_host.log");
     path_in_scratch(out, sizeof(out), "ext4_host.out");
@@ -580,11 +593,13 @@ static void test_host_ext4(void) {
     uint8_t *d1 = mk_content(100000, 11);
     uint8_t *d2 = mk_content(1u << 20, 12);
     uint8_t *d3 = mk_content(1000, 13);
-    CHECK(d1 && d2 && d3, "allocate host sources");
-    if (!d1 || !d2 || !d3) { free(d1); free(d2); free(d3); return; }
+    uint8_t *d4 = mk_content(3000, 14);
+    CHECK(d1 && d2 && d3 && d4, "allocate host sources");
+    if (!d1 || !d2 || !d3 || !d4) { free(d1); free(d2); free(d3); free(d4); return; }
     CHECK(write_host_file(src1, d1, 100000) == 0, "write src100k");
     CHECK(write_host_file(src2, d2, 1u << 20) == 0, "write src1m");
     CHECK(write_host_file(src3, d3, 1000) == 0, "write src1k");
+    CHECK(write_host_file(src4, d4, 3000) == 0, "write src_ea");
 
     char qimg[700], qlog[700];
     shq(img, qimg, sizeof(qimg));
@@ -602,6 +617,10 @@ static void test_host_ext4(void) {
     fprintf(sf, "write %s /dir/nested.bin\n", src1);
     fprintf(sf, "write /dev/null /empty.bin\n");
     fprintf(sf, "symlink /shortlink plain.bin\n");
+    /* An external xattr block is charged to i_blocks, but the target is
+     * still stored inline and the kernel still treats it as a fast
+     * symlink; the reader must not send i_block[] to the block map. */
+    fprintf(sf, "ea_set -f %s /shortlink user.big\n", src4);
     fprintf(sf, "symlink /longlink usr/lib/some/deep/path/that/is/longer/"
                 "than-sixty/bytes/target-name.bin\n");
     fprintf(sf, "set_inode_field /plain.bin uid 70000\n");
@@ -1028,7 +1047,8 @@ static void test_corruption(void) {
         memcpy(m, synth_img, synth_size);
         uint64_t off = inode_offset(&g, synth_small_ino);
         CHECK(off + g.isz <= synth_size, "small.bin inode offset");
-        wr32(m + off + 60, (uint32_t)(g.blocks + 100));  /* i_block[5] */
+        if (off + g.isz <= synth_size)
+            wr32(m + off + 60, (uint32_t)(g.blocks + 100));  /* i_block[5] */
         char cfs[600];
         path_in_scratch(cfs, sizeof(cfs), "ext4_corrupt.cfs");
         CFS *c = container_with_image(cfs, m, synth_size);
@@ -1061,11 +1081,17 @@ static void test_corruption(void) {
     if (rootblk_img) {
         memcpy(rootblk_img, synth_img, synth_size);
         uint64_t off = inode_offset(&g, 2);
-        uint64_t rootb = rd32(rootblk_img + off + 60);
-        if (g.isz > 128 && rd16(rootblk_img + off + 58))
-            rootb |= (uint64_t)rd16(rootblk_img + off + 58) << 32;
-        CHECK(rootb * g.bs + 8 <= synth_size, "root dir block in range");
-        uint8_t *dirblk = rootblk_img + rootb * g.bs;
+        uint64_t rootb = 0;
+        int have = off + g.isz <= synth_size;
+        if (have) {
+            rootb = rd32(rootblk_img + off + 60);
+            if (g.isz > 128 && rd16(rootblk_img + off + 58))
+                rootb |= (uint64_t)rd16(rootblk_img + off + 58) << 32;
+        }
+        have = have && rootb != 0 && rootb * g.bs + 8 <= synth_size;
+        CHECK(have, "root dir block in range");
+        uint8_t dummy[8] = { 0 };
+        uint8_t *dirblk = have ? rootblk_img + rootb * g.bs : dummy;
 
         /* rec_len = 3: below the 8-byte minimum, not 4-byte aligned. */
         uint8_t save[2] = {dirblk[4], dirblk[5]};
@@ -1129,7 +1155,8 @@ static void test_corruption(void) {
         uint64_t off = inode_offset(&hg, host_uninit_ino);
         CHECK(off + hg.isz <= host_size, "uninit inode offset");
         /* Inline index entry: ei_leaf_lo is i_block[4] at +56. */
-        wr32(m + off + 56, (uint32_t)(hg.blocks + 100));
+        if (off + hg.isz <= host_size)
+            wr32(m + off + 56, (uint32_t)(hg.blocks + 100));
         char cfs[600];
         path_in_scratch(cfs, sizeof(cfs), "ext4_corrupt.cfs");
         CFS *c = container_with_image(cfs, m, host_size);
@@ -1199,7 +1226,7 @@ static void compare_rdump(const char *dest, const uint8_t *iso,
             char buf[4096];
             ssize_t lr = readlink(hp, buf, sizeof(buf) - 1);
             if (lr >= 0) buf[lr] = 0;
-            if (lr < 0 || (S_ISLNK(st.st_mode) && strcmp(buf, e->link))) {
+            if (lr < 0 || !S_ISLNK(st.st_mode) || strcmp(buf, e->link)) {
                 if (bad < 10) printf("FAIL: rdump symlink %s\n", e->path);
                 bad++;
             }
@@ -1389,11 +1416,151 @@ static void test_alpine(int argc, char **argv) {
 }
 
 /* ── main ─────────────────────────────────────────────────────── */
+/* ── 64 KiB blocks: rec_len 65536 is stored as 0xFFFF ────────── */
+static uint32_t rec64(const uint8_t *p, uint32_t bs) {
+    uint32_t rec = rd16(p + 4);
+    if (bs == 65536u) {
+        if (rec == 0xFFFFu || rec == 0) return 65536u;
+        return (rec & 0xFFFCu) | ((rec & 3u) << 16);
+    }
+    return rec;
+}
+
+/* Independent count of the live dirents in one block (the test's own
+ * expectation, decoded from the ext4 rules rather than the driver). */
+static int count_dirents(const uint8_t *blk, uint32_t bs) {
+    size_t pos = 0;
+    int n = 0;
+    while (pos + 8 <= bs) {
+        uint32_t eino = rd32(blk + pos);
+        uint32_t rec = rec64(blk + pos, bs);
+        if (rec < 8 || (rec & 3u) || rec > bs - pos) return -1;
+        uint8_t nl = blk[pos + 6];
+        if (eino && nl && pos + 8 + nl <= bs) {
+            const char *nm = (const char *)(blk + pos + 8);
+            if (!(nl == 1 && nm[0] == '.') &&
+                !(nl == 2 && nm[0] == '.' && nm[1] == '.')) n++;
+        }
+        pos += rec;
+    }
+    return pos == bs ? n : -1;
+}
+
+static uint64_t parse_phys(const char *out, const char *key) {
+    const char *p = strstr(out, key);
+    return p ? strtoull(p + strlen(key), NULL, 10) : 0;
+}
+
+static void test_64k_blocks(void) {
+    printf("=== 64 KiB blocks: rec_len 65536 stored as 0xFFFF ===\n");
+    if (!cmd_exists("mke2fs") || !cmd_exists("debugfs")) {
+        printf("SKIP: mke2fs/debugfs not installed\n");
+        return;
+    }
+    char img[600], cfs[600], script[600], log[600], out[600];
+    path_in_scratch(img, sizeof(img), "ext4_64k.img");
+    path_in_scratch(cfs, sizeof(cfs), "ext4_64k.cfs");
+    path_in_scratch(script, sizeof(script), "ext4_64k.dbg");
+    path_in_scratch(log, sizeof(log), "ext4_64k.log");
+    path_in_scratch(out, sizeof(out), "ext4_64k.out");
+    char qimg[700], qscript[700], qlog[700];
+    shq(img, qimg, sizeof qimg);
+    shq(script, qscript, sizeof qscript);
+    shq(log, qlog, sizeof qlog);
+
+    /* 64K blocks exceed this host's page size; mke2fs proceeds only with -F,
+     * and some builds refuse outright — skip rather than fail. */
+    char cmd[4096];
+    snprintf(cmd, sizeof cmd, "mke2fs -q -F -t ext4 -b 65536 %s 128M",
+             qimg);
+    (void)run_cmd(cmd);
+    /* mke2fs warns (and may exit nonzero) about 64K blocks on a 4K-page
+     * host but still writes the image; refuse only when it did not. */
+    if (access(img, R_OK) != 0) {
+        printf("SKIP: mke2fs refuses 64K blocks on this host\n");
+        return;
+    }
+
+    FILE *sf = fopen(script, "w");
+    if (!sf) { CHECK(0, "open 64K script"); return; }
+    fprintf(sf, "mkdir /d\n");
+    for (int i = 0; i < 260; i++) {
+        char name[260];
+        memset(name, 'a' + i % 26, 250);
+        name[250] = 0;
+        fprintf(sf, "mkdir /d/%s%03d\n", name, i);
+    }
+    fclose(sf);
+    snprintf(cmd, sizeof cmd, "debugfs -w -f %s %s > %s 2>&1",
+             qscript, qimg, qlog);
+    CHECK(run_cmd(cmd), "debugfs populate 64K");
+
+    CHECK(debugfs_req(img, "stat /d", out), "stat /d");
+    size_t olen = 0;
+    uint8_t *ob = read_host_file(out, &olen);
+    if (!ob) { CHECK(0, "read 64K stat"); return; }
+    /* stat prints the extent list as "(0):1072, (1):1322" (or "(0-1):…"). */
+    uint64_t b0 = parse_phys((char *)ob, "(0):");
+    uint64_t b1 = parse_phys((char *)ob, "(1):");
+    if (!b0) {
+        uint64_t r = parse_phys((char *)ob, "(0-1):");
+        if (r) { b0 = r; b1 = r + 1; }
+    }
+    free(ob);
+    if (!b0 || !b1) {
+        printf("SKIP: /d did not land in two separate blocks\n");
+        return;
+    }
+
+    size_t ilen = 0;
+    uint8_t *ib = read_host_file(img, &ilen);
+    CHECK(ib != NULL, "read 64K image");
+    if (!ib) return;
+    struct geom g;
+    if (image_geometry(ib, ilen, &g) != 0 || g.bs != 65536u ||
+        (b1 + 1) * 65536u > ilen) {
+        printf("SKIP: unexpected 64K geometry\n");
+        free(ib);
+        return;
+    }
+    int expect = count_dirents(ib + b0 * 65536u, 65536u);
+    CHECK(expect > 0, "live dirents in the first block (%d)", expect);
+    CHECK(expect < 260, "the directory really spans two blocks");
+
+    /* A dx_node / emptied block starts with a fake dirent covering the
+     * whole block: inode 0, rec_len = blocksize, stored as 0xFFFF. */
+    uint8_t *sb = ib + b1 * 65536u;
+    memset(sb, 0, 8);
+    sb[4] = 0xFF;
+    sb[5] = 0xFF;
+
+    CFS *c = container_with_image(cfs, ib, ilen);
+    CHECK(c != NULL, "wrap 64K image");
+    if (c) {
+        CfsExt4 *fs = cfs_ext4_open(c, 0, ilen);
+        CHECK(fs != NULL, "open 64K image: %s", strerror(errno));
+        if (fs) {
+            CfsExt4Dirent *de = calloc(300, sizeof *de);
+            int n = de ? cfs_ext4_ls(fs, "/d", de, 300) : -2;
+            CHECK(n == expect, "64K ls: %d entries, expected %d (%s)",
+                  n, expect, n < 0 ? strerror(errno) : "ok");
+            if (n == expect && expect > 0)
+                printf("64K: %d entries listed past a fake dirent\n", n);
+            free(de);
+            cfs_ext4_close(fs);
+        }
+        cfs_close(c);
+        unlink(cfs);
+    }
+    free(ib);
+}
+
 int main(int argc, char **argv) {
     setvbuf(stdout, NULL, _IONBF, 0);
     test_synthetic();
     test_host_ext4();
     test_other_layouts();
+    test_64k_blocks();
     test_corruption();
     test_alpine(argc, argv);
 

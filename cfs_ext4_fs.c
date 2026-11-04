@@ -382,18 +382,25 @@ static int inode_is_symlink(const Ext4Inode *in) {
     return (in->i_mode & 0170000u) == 0120000u;
 }
 
-/* File size.  Directories and symlinks use only the low 32 bits (the field
- * next to it is i_dir_acl / legacy), regular files use i_size_high too.  A
- * sparse regular file may legitimately be larger than the filesystem's own
- * block count, so the bound is ext4's block-address space (2^32 blocks),
- * not s_blocks_count; callers only ever read the range they ask for. */
+/* File size.  Directories and symlinks normally use only the low 32 bits
+ * (the field next to it is i_dir_acl / legacy), regular files use
+ * i_size_high too — and so do directories once the large_dir feature says
+ * the high half is live (the kernel's ext4_isize() does exactly that).
+ * A sparse regular file may legitimately be larger than the filesystem's
+ * own block count, so the bound is ext4's block-address space (2^32
+ * blocks), not s_blocks_count; callers only ever read the range they ask
+ * for. */
 static uint64_t inode_size(const CfsExt4 *fs, const Ext4Inode *in) {
     uint64_t sz = in->i_size_lo;
-    if (inode_is_reg(in)) {
-        /* i_size_high is meaningful only with the large_file feature; on
-         * an old ext2 filesystem that field is unused (or i_dir_acl on a
-         * directory) and must not be read as size. */
-        if (fs->ro_compat & EXT4_RO_COMPAT_LARGE_FILE)
+    int large = inode_is_reg(in) ||
+                (fs->incompat & EXT4_INCOMPAT_LARGEDIR);
+    if (large) {
+        /* i_size_high is meaningful only with the large_file feature (for
+         * regular files) or large_dir (for directories); on an old ext2
+         * filesystem that field is unused (or i_dir_acl on a directory)
+         * and must not be read as size. */
+        if ((inode_is_reg(in) && (fs->ro_compat & EXT4_RO_COMPAT_LARGE_FILE)) ||
+            (!inode_is_reg(in) && (fs->incompat & EXT4_INCOMPAT_LARGEDIR)))
             sz |= (uint64_t)in->i_size_high << 32;
         uint64_t max = ((uint64_t)UINT32_MAX + 1u) * fs->bs;
         if (sz > max) return UINT64_MAX;
@@ -470,7 +477,15 @@ static int extent_map(CfsExt4 *fs, const uint8_t *hdr, int inline_node,
              * or not the 64bit feature is set. */
             start |= (uint64_t)le16p(p + 6) << 32;
             start += within;
+            if (start >> 32) { errno = EOVERFLOW; return -1; }
             if (start >= fs->blocks) { errno = EIO; return -1; }
+            /* The run has to stop at the end of the filesystem: the caller
+             * reads it in one go, and the blocks after the first one were
+             * never range-checked. */
+            if (*run > fs->blocks - start) {
+                *run = fs->blocks - start;
+                if (*run == 0) { errno = EIO; return -1; }
+            }
             *hole = 0;
             *pblk = start;
             return 0;
@@ -506,6 +521,7 @@ static int extent_map(CfsExt4 *fs, const uint8_t *hdr, int inline_node,
      * Note this differs from ext4_extent, whose start fields are at +8/+6. */
     uint64_t leaf = le32p(best + 4);
     leaf |= (uint64_t)le16p(best + 8) << 32;
+    if (leaf >> 32) { errno = EOVERFLOW; return -1; }
     if (leaf >= fs->blocks) { errno = EIO; return -1; }
 
     uint8_t *block = malloc(fs->bs);
@@ -735,7 +751,18 @@ static int dir_scan(CfsExt4 *fs, uint32_t dir_ino, const Ext4Inode *in,
             if (fs->bs - pos < 8u) { errno = EIO; rc = -1; break; }
             const uint8_t *de = blk + pos;
             uint32_t eino = le32p(de);
-            uint16_t rec = le16p(de + 4);
+            uint32_t rec = le16p(de + 4);
+            if (fs->bs == 65536u) {
+                /* A 64K block cannot be described by a 16-bit field: the
+                 * kernel stores blocksize as 0xFFFF (or 0) and the two top
+                 * bits of other lengths in the low two bits
+                 * (ext4_rec_len_from_disk).  Internal dx_node blocks and
+                 * full-block dirents rely on it. */
+                if (rec == 0xFFFFu || rec == 0)
+                    rec = 65536u;
+                else
+                    rec = (rec & 0xFFFCu) | ((rec & 3u) << 16);
+            }
             uint8_t nlen = de[6];
             uint8_t ftype = de[7];
 
@@ -745,8 +772,8 @@ static int dir_scan(CfsExt4 *fs, uint32_t dir_ino, const Ext4Inode *in,
                 break;
             }
             if (eino) {
-                if (nlen == 0 || 8u + (size_t)nlen > rec ||
-                    memchr(de + 8, 0, nlen)) {
+                if (eino > fs->inodes || nlen == 0 ||
+                    8u + (size_t)nlen > rec || memchr(de + 8, 0, nlen)) {
                     errno = EIO;
                     rc = -1;
                     break;
@@ -763,7 +790,11 @@ static int dir_scan(CfsExt4 *fs, uint32_t dir_ino, const Ext4Inode *in,
                     if (ftype == CFS_EXT4_FT_UNKNOWN) {
                         /* Revision-0 ext2 stores no type in the entry. */
                         Ext4Inode child;
-                        if (read_inode(fs, eino, &child)) { rc = -1; break; }
+                        if (read_inode(fs, eino, &child)) {
+                            errno = EIO;   /* a dirent must name a live inode */
+                            rc = -1;
+                            break;
+                        }
                         ftype = (uint8_t)mode_type(child.i_mode);
                     }
                     out.file_type = ftype;
@@ -999,7 +1030,15 @@ ssize_t cfs_ext4_readlink(CfsExt4 *fs, const char *path,
     n = size < cap - 1u ? (size_t)size : cap - 1u;
 
     if (n) {
-        int fast = !(in.i_flags & EXT4_EXTENTS_FL) && in.i_blocks_lo == 0;
+        /* The kernel decides "fast symlink" by comparing i_blocks with the
+         * external xattr block it may own (ext4_inode_is_fast_symlink):
+         * i_blocks counts that block, so a short target with big xattrs is
+         * still stored inline. */
+        uint64_t acl = in.i_file_acl_lo;
+        if (fs->isz > 128u) acl |= (uint64_t)in.i_file_acl_high << 32;
+        uint64_t ea = acl ? fs->bs / 512u : 0;
+        int fast = !(in.i_flags & EXT4_EXTENTS_FL) &&
+                   inode_blocks(fs, &in) == ea;
         if (fast) {
             if (size > 60u) { errno = EIO; return -1; }
             memcpy(buf, in.i_block, n);
