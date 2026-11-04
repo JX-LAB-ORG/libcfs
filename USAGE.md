@@ -166,6 +166,11 @@ Installing from an ISO:
 # Size the system partition explicitly; the rest of the disk stays unallocated
 ./cfs-tool install alpine.iso 1G uefi.cfs --uefi --root 512M --esp 64M
 
+# A disk that actually boots the live system under UEFI: the stock GRUB in
+# the ISO's EFI image finds its root by the ISO9660 label, so the ISO also
+# goes into its own partition
+./cfs-tool install alpine.iso 1G live.cfs --uefi --iso-part
+
 # "install into partition n" on n equal Linux partitions (MBR; -g for GPT)
 ./cfs-tool install alpine.iso 1G root.cfs -p 1
 
@@ -188,7 +193,11 @@ EFI GUID).  The ESP is a fresh FAT32 volume holding the files from the ISO's
 El Torito EFI image (Alpine's holds `EFI/BOOT/BOOTX64.EFI`, the GRUB the
 firmware loads) — the same thing an installer does, so the ESP can be any
 size and take more loaders later.  `--esp-raw` writes the image verbatim
-instead, and an ESP below the FAT32 minimum (33MiB) falls back to that.  The
+instead, and an ESP below the FAT32 minimum (33MiB) falls back to that.
+`--iso-part` adds one more partition holding the ISO image itself: the
+loader that ships in the ISO's EFI image looks its root up by the ISO9660
+volume label, so with it the disk boots the live system (verified in QEMU
+with OVMF up to the Alpine login prompt).  The
 ESP is 64MiB by default (`--esp` overrides it) and the system partition takes
 the rest unless `--root` gives a size, in which case the remaining space is
 left unallocated.

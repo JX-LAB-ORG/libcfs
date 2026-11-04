@@ -335,7 +335,10 @@ static void install_usage(const char *prog) {
         "          from the ISO's El Torito EFI image; the system partition\n"
         "          then holds the ISO tree.  --esp <size> overrides the 64MB\n"
         "          default; --esp-raw writes the EFI image verbatim instead\n"
-        "          of building a FAT32 ESP from its files.\n"
+        "          of building a FAT32 ESP from its files.  --iso-part adds a\n"
+        "          partition holding the ISO image itself: the ISO's GRUB\n"
+        "          finds its root by the ISO9660 label, so this is what\n"
+        "          makes the disk boot the live system.\n"
         "          --uefi --live marks the system partition read-only.\n"
         "  --live: live-media layout, GPT by default:\n"
         "          partition 1 = system, ext4 with the ISO tree, marked\n"
@@ -902,13 +905,14 @@ int main(int argc, char *argv[]) {
         const char *iso_path = argv[2], *size_str = argv[3], *out = argv[4];
         int part = 0, part_req = 0, gpt = 0, raw = 0;
         int live = 0, bare = 0, mbr = 0, persist_req = 0;
-        int uefi = 0, esp_req = 0, root_req = 0, esp_raw = 0;
+        int uefi = 0, esp_req = 0, root_req = 0, esp_raw = 0, iso_part = 0;
         uint64_t persist_sz = 0, esp_sz = 0, root_sz = 0;
         for (int i = 5; i < argc; i++) {
             if (!strcmp(argv[i], "-p") && i + 1 < argc) { part = atoi(argv[++i]); part_req = 1; }
             else if (!strcmp(argv[i], "--live")) live = 1;
             else if (!strcmp(argv[i], "--uefi")) uefi = 1;
             else if (!strcmp(argv[i], "--esp-raw")) esp_raw = 1;
+            else if (!strcmp(argv[i], "--iso-part")) iso_part = 1;
             else if (!strcmp(argv[i], "--root")) {
                 if (i + 1 >= argc) { fprintf(stderr, "install: --root needs a size\n"); return 1; }
                 if (parse_flash_size(argv[++i], &root_sz) != 0) {
@@ -949,6 +953,10 @@ int main(int argc, char *argv[]) {
         }
         if (esp_req && !uefi) {
             fprintf(stderr, "install: --esp only makes sense with --uefi\n");
+            return 1;
+        }
+        if (iso_part && !uefi) {
+            fprintf(stderr, "install: --iso-part only makes sense with --uefi\n");
             return 1;
         }
         if (part_req && part < 1) {
@@ -997,7 +1005,7 @@ int main(int argc, char *argv[]) {
         /* Work out the live layout before creating the output: a size error
          * must not leave a half-built image behind. */
         uint64_t sys_start = 0, sys_sz = disk_sz, per_start = 0, per_sz = 0;
-        uint64_t esp_start = 0, esp_len = 0;
+        uint64_t esp_start = 0, esp_len = 0, iso_start = 0, iso_len = 0;
         const uint8_t *efi_img = NULL;
         size_t efi_len = 0;
         if (uefi) {
@@ -1052,20 +1060,30 @@ int main(int argc, char *argv[]) {
                 free(iso); return 1;
             }
             sys_start = esp_start + esp_len;
+            uint64_t isop = 0;
+            if (iso_part) {
+                isop = ((uint64_t)isz + LIVE_ALIGN - 1) & ~(LIVE_ALIGN - 1);
+                if (isop > usable_end - per - sys_start - (4ULL << 20)) {
+                    fprintf(stderr, "install: no room for the ISO partition (%llu MB) on this disk\n",
+                            (unsigned long long)(isop >> 20));
+                    free(iso); return 1;
+                }
+            }
             if (root_req) {
                 if (root_sz == 0 || root_sz > UINT64_MAX - (LIVE_ALIGN - 1)) {
                     fprintf(stderr, "install: bad --root size\n");
                     free(iso); return 1;
                 }
                 sys_sz = (root_sz + LIVE_ALIGN - 1) & ~(LIVE_ALIGN - 1);
-                if (sys_sz > usable_end - per - sys_start) {
+                if (sys_sz > usable_end - per - isop - sys_start) {
                     fprintf(stderr, "install: --root %llu MB does not fit next to the ESP and persistent partition\n",
                             (unsigned long long)(root_sz >> 20));
                     free(iso); return 1;
                 }
             } else {
-                sys_sz = usable_end - per - sys_start;
+                sys_sz = usable_end - per - isop - sys_start;
             }
+            if (iso_part) { iso_start = sys_start + sys_sz; iso_len = isop; }
             per_start = usable_end - per;
             per_sz = per;
             if (sys_sz < (uint64_t)isz) {
@@ -1146,6 +1164,13 @@ int main(int argc, char *argv[]) {
                 fprintf(stderr, "install: system partition setup failed (%d)\n", sys_idx);
                 cfs_close(c); unlink(tmpout); free(tmpout); free(iso); return 1;
             }
+            if (iso_part) {
+                int ip = cfs_part_add(c, iso_start, iso_len, MBR_TYPE_LINUX, NULL, 0);
+                if (ip < 1) {
+                    fprintf(stderr, "install: ISO partition setup failed (%d)\n", ip);
+                    cfs_close(c); unlink(tmpout); free(tmpout); free(iso); return 1;
+                }
+            }
             if (persist_req) {
                 per_idx = cfs_part_add(c, per_start, per_sz, MBR_TYPE_LINUX, NULL, 0);
                 if (per_idx < 1) {
@@ -1190,6 +1215,19 @@ int main(int argc, char *argv[]) {
                     printf("cfs: ESP %llu MB holding the ISO's EFI image verbatim\n",
                            (unsigned long long)(esp_len >> 20));
                 }
+            }
+        }
+        if (rc == 0 && iso_part) {
+            /* The ISO's own GRUB finds its root by the ISO9660 label, so the
+             * medium has to exist on the disk as a filesystem GRUB can see:
+             * the ISO bytes in a partition.  This is what makes the disk a
+             * bootable live medium. */
+            if (cfs_block_write(c, iso, (size_t)isz, (off_t)iso_start) != 0) {
+                fprintf(stderr, "install: writing the ISO into its partition failed\n");
+                rc = -1;
+            } else {
+                printf("cfs: ISO image in partition at %llu MB (live boot uses it)\n",
+                       (unsigned long long)(iso_start >> 20));
             }
         }
         if (rc == 0 && persist_req) {
