@@ -135,7 +135,18 @@ static void mbr_chs(uint32_t lba, uint8_t chs[3]) {
  * truncated value is worse than refusing: a 4TiB disk with a partition at
  * LBA 2^32 parses back as LBA 0, and a 2^32-sector partition parses back as
  * size 0 (it disappears from the table).  Validate the whole range first. */
-static int mbr_build(uint8_t *sec, const CfsPartition *parts, int n) {
+/* RFC 4122-shaped GUID from four 32-bit values: deterministic (identical
+ * installs stay byte-identical) but non-zero and layout-specific. */
+static void derive_guid(uint8_t out[16], uint32_t a, uint32_t b,
+                        uint32_t c, uint32_t d) {
+    uint32_t v[4] = { a, b, c, d };
+    memcpy(out, v, 16);
+    out[6] = (uint8_t)((out[6] & 0x0F) | 0x40);   /* version 4 */
+    out[8] = (uint8_t)((out[8] & 0x3F) | 0x80);   /* RFC variant */
+}
+
+static int mbr_build(uint8_t *sec, const CfsPartition *parts, int n,
+                     const uint8_t *old) {
     memset(sec, 0, MBR_SECTOR_SIZE);
     for (int i = 0; i < n && i < MBR_PART_ENTRIES; i++) {
         uint64_t start = parts[i].start / MBR_SECTOR_SIZE;
@@ -162,6 +173,29 @@ static int mbr_build(uint8_t *sec, const CfsPartition *parts, int n) {
     }
     sec[MBR_SIG_OFF] = MBR_SIG_HI;
     sec[MBR_SIG_OFF + 1] = MBR_SIG_LO;
+    /* Disk signature (offset 440): preserve the existing one — a foreign
+     * MBR's identity is what Windows/parted report as label-id — otherwise
+     * derive one from the entries so cfs-made disks are not all 0. */
+    uint32_t sig = 0;
+    if (old && old[MBR_SIG_OFF] == MBR_SIG_HI && old[MBR_SIG_OFF + 1] == MBR_SIG_LO)
+        sig = le32r(old + 440);
+    if (!sig && n > 0) {
+        uint32_t acc = 0x811C9DC5u;
+        for (int i = 0; i < n && i < MBR_PART_ENTRIES; i++) {
+            uint8_t tmp[12];
+            le32w(tmp, (uint32_t)(parts[i].start / MBR_SECTOR_SIZE));
+            le32w(tmp + 4, (uint32_t)(parts[i].size / MBR_SECTOR_SIZE));
+            tmp[8] = parts[i].mbr_type;
+            tmp[9] = parts[i].bootable;
+            tmp[10] = (uint8_t)parts[i].index;
+            tmp[11] = 0;
+            acc = cfs_crc32(tmp, sizeof tmp) ^ acc;
+        }
+        sig = acc ? acc : 1u;
+    }
+    /* An empty table keeps signature 0: the first real save derives one
+     * from the entries, so cfs-created disks are not all identical. */
+    le32w(sec + 440, sig);
     return 0;
 }
 
@@ -213,15 +247,57 @@ static int gpt_parse(const uint8_t *table, size_t table_len,
         const char *tn = gpt_type_name(ge->type_guid);
         snprintf(p->type_str, sizeof(p->type_str), "%s", tn ? tn : "unknown");
         guid_to_str(ge->type_guid, p->guid);
+        /* The unique partition GUID and the name are the disk's identity to
+         * udev (/dev/disk/by-partuuid) and to other partitioning tools; keep
+         * them so a rebuild does not rename or re-identify foreign entries. */
+        guid_to_str(ge->unique_guid, p->uguid);
+        {
+            int k = 0;
+            for (int u = 0; u < 36; u++) {
+                unsigned ch = (unsigned)ge->name[2 * u] |
+                              ((unsigned)ge->name[2 * u + 1] << 8);
+                if (!ch) break;
+                p->name[k++] = (ch >= 32 && ch < 127) ? (char)ch : '?';
+            }
+            p->name[k] = 0;
+        }
     }
     return n;
 }
 
 static void gpt_build(uint8_t *lba0, uint8_t *hdr, uint8_t *entries,
                       const CfsPartition *parts, int n,
-                      uint64_t disk_sectors) {
+                      uint64_t disk_sectors, const uint8_t *old_table) {
+    /* Disk GUID: keep the one already on disk (editing a foreign table must
+     * not rename the disk), otherwise derive a non-zero one from the layout.
+     * Deriving keeps identical installs byte-identical. */
+    uint8_t disk_guid[16];
+    const uint8_t *old_hdr = old_table ? old_table + 512 : NULL;
+    static const uint8_t zero16[16] = { 0 };
+    if (old_hdr && !memcmp(old_hdr, GPT_HEADER_SIG, 8) &&
+        memcmp(old_hdr + 56, zero16, 16)) {
+        memcpy(disk_guid, old_hdr + 56, 16);
+    } else {
+        uint32_t acc = 0x811C9DC5u;
+        for (int i = 0; i < n; i++) {
+            uint8_t tmp[20];
+            le32w(tmp, (uint32_t)(parts[i].start / MBR_SECTOR_SIZE));
+            le32w(tmp + 4, (uint32_t)((parts[i].start / MBR_SECTOR_SIZE) >> 32));
+            le32w(tmp + 8, (uint32_t)(parts[i].size / MBR_SECTOR_SIZE));
+            le32w(tmp + 12, (uint32_t)((parts[i].size / MBR_SECTOR_SIZE) >> 32));
+            tmp[16] = (uint8_t)parts[i].index;
+            tmp[17] = parts[i].mbr_type;
+            tmp[18] = (uint8_t)parts[i].bootable;
+            tmp[19] = 0;
+            acc = cfs_crc32(tmp, sizeof tmp) ^ acc;
+        }
+        acc ^= (uint32_t)disk_sectors;
+        derive_guid(disk_guid, acc, acc ^ 0xA5A5A5A5u,
+                    (uint32_t)(disk_sectors >> 32) ^ acc, ~acc);
+    }
+
     /* Protective MBR @LBA0 (type 0xEE, NOT the 0xEF ESP type) */
-    mbr_build(lba0, NULL, 0);
+    mbr_build(lba0, NULL, 0, old_table);
     MbrEntry *pe = (MbrEntry *)(lba0 + MBR_PART_OFF);
     pe->type = MBR_TYPE_GPT_PROT;
     le32w((uint8_t *)&pe->start_lba, 1);
@@ -254,12 +330,18 @@ static void gpt_build(uint8_t *lba0, uint8_t *hdr, uint8_t *entries,
                      !strcmp(parts[i].type_str, "ntfs"))  tg = GPT_GUID_MS;
             memcpy(ge->type_guid, tg, 16);
         }
-        /* unique guid: derive deterministically from the slot */
+        /* unique guid: keep the one the entry already had; a new entry gets
+         * one derived from the disk GUID and its slot (stable, and distinct
+         * between disks, unlike the old slot-only value). */
         uint8_t u[16];
-        memset(u, 0, 16);
-        u[0] = 0xCF; u[1] = 0x53;
-        u[5] = (uint8_t)(slot >> 8); u[6] = (uint8_t)slot;
-        u[8] = (uint8_t)(slot * 7); u[9] = (uint8_t)(slot * 3);
+        if (parts[i].uguid[0] && guid_from_str(parts[i].uguid, u) == 0) {
+            /* preserved */
+        } else {
+            uint32_t a = cfs_crc32(disk_guid, 16) ^ (uint32_t)slot;
+            derive_guid(u, a, (uint32_t)slot, a * 2654435761u, ~a);
+            u[0] ^= 0xCF;
+            u[1] ^= 0x53;
+        }
         memcpy(ge->unique_guid, u, 16);
         uint64_t start = parts[i].start / MBR_SECTOR_SIZE;
         uint64_t sectors = parts[i].size / MBR_SECTOR_SIZE;
@@ -272,9 +354,12 @@ static void gpt_build(uint8_t *lba0, uint8_t *hdr, uint8_t *entries,
          * bootable) is owned by `bootable`. */
         le64w((uint8_t *)&ge->attrs,
               (parts[i].attrs & ~4ULL) | (parts[i].bootable ? 4ULL : 0));
-        /* name: "cfs-partN" UTF-16LE */
+        /* name: keep the existing one, otherwise "cfs-partN" (UTF-16LE) */
         char nm[32];
-        snprintf(nm, sizeof(nm), "cfs-part%d", slot + 1);
+        if (parts[i].name[0])
+            snprintf(nm, sizeof(nm), "%s", parts[i].name);
+        else
+            snprintf(nm, sizeof(nm), "cfs-part%d", slot + 1);
         for (int j = 0; nm[j] && j < 32; j++) { ge->name[j * 2] = (uint8_t)nm[j]; ge->name[j * 2 + 1] = 0; }
     }
 
@@ -291,7 +376,7 @@ static void gpt_build(uint8_t *lba0, uint8_t *hdr, uint8_t *entries,
      * formula reserved 34 sectors too many and disagreed with the bounds
      * cfs_part_add now enforces. */
     le64w((uint8_t *)(hdr + 48), disk_sectors - GPT_LAST_USABLE_RESERVE);
-    memset(hdr + 56, 0, 16);   /* disk guid: zero (not user-visible in v1) */
+    memcpy(hdr + 56, disk_guid, 16);
     le64w((uint8_t *)(hdr + 72), GPT_ENTRIES_LBA);
     le32w((uint8_t *)(hdr + 80), GPT_ENTRIES_MAX);
     le32w((uint8_t *)(hdr + 84), GPT_ENTRY_SIZE);
@@ -345,7 +430,10 @@ static int part_load(CFS *c) {
 static int part_save(CFS *c) {
     if (c->part_kind == CFS_PART_MBR) {
         uint8_t sec[MBR_SECTOR_SIZE];
-        if (mbr_build(sec, c->part_cache, c->part_n) != 0) {
+        /* Keep the disk signature of the table we are replacing. */
+        uint8_t old[MBR_SECTOR_SIZE];
+        int have_old = cfs_block_read(c, old, sizeof old, 0) == (ssize_t)sizeof old;
+        if (mbr_build(sec, c->part_cache, c->part_n, have_old ? old : NULL) != 0) {
             c->part_kind = -1;   /* the cache cannot be written; re-read it */
             return -1;
         }
@@ -391,7 +479,7 @@ static int part_save(CFS *c) {
             return -1;
         }
 
-        gpt_build(lba0, hdr, entries, c->part_cache, c->part_n, sectors);
+        gpt_build(lba0, hdr, entries, c->part_cache, c->part_n, sectors, oldprim);
 
         /* Backup header: same table, located at the last LBA and pointing at
          * the backup entry array (32 sectors before it). */
@@ -509,7 +597,9 @@ int cfs_part_label(CFS *c, int kind) {
     }
     if (kind == CFS_PART_MBR) {
         uint8_t sec[MBR_SECTOR_SIZE];
-        mbr_build(sec, NULL, 0);
+        uint8_t old[MBR_SECTOR_SIZE];
+        int have_old = cfs_block_read(c, old, sizeof old, 0) == (ssize_t)sizeof old;
+        mbr_build(sec, NULL, 0, have_old ? old : NULL);
         if (cfs_block_write(c, sec, sizeof(sec), 0) != 0) return -1;
         c->part_kind = -1;
         return 0;

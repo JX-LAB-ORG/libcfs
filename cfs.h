@@ -190,7 +190,9 @@ typedef struct {
     uint8_t  mbr_type;   /* MBR type byte (0 for GPT) */
     int      bootable;   /* 1 = boot flag (MBR status 0x80) */
     char     type_str[40];
-    char     guid[37];   /* GPT partition GUID */
+    char     guid[37];   /* GPT partition *type* GUID */
+    char     uguid[37];  /* GPT unique partition GUID (preserved on rebuild) */
+    char     name[37];   /* GPT partition name (UTF-8, preserved on rebuild) */
     uint64_t attrs;      /* GPT attribute bits (bit 2 = legacy bootable,
                           * bit 60 = read-only); 0 for MBR */
 } CfsPartition;
