@@ -1,7 +1,11 @@
 /* vblk_probe — probe the virtual block device (run under cfs_block_hook.so)
  * usage: vblk_probe <dev> size64|ssz|getsize|rdev|rrpart
  *        vblk_probe <dev> read <off> <len>     (hex bytes)
- *        vblk_probe <dev> write <off> <len>    (ok | fail:<errno>) */
+ *        vblk_probe <dev> preadv <off> <len>   (hex bytes, two iovecs)
+ *        vblk_probe <dev> write <off> <len>    (ok | fail:<errno>)
+ *        vblk_probe <dev> pwritev <off> <len>  (ok | fail:<errno>)
+ *        vblk_probe <dev> lock                  (ok:unlocked | ...) */
+#define _GNU_SOURCE
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -14,6 +18,8 @@
 #include <unistd.h>
 #include <linux/fs.h>
 #include <linux/hdreg.h>
+#include <sys/uio.h>
+#include <dlfcn.h>
 
 int main(int argc, char **argv) {
     if (argc < 3) return 2;
@@ -81,6 +87,25 @@ int main(int argc, char **argv) {
         printf("\n");
         return 0;
     }
+    /* QEMU's block layer reaches the device through preadv(), not pread();
+     * a hook that misses the vector entry points passes every scalar probe
+     * and still fails every QEMU request. */
+    if (!strcmp(cmd, "preadv") && argc >= 5) {
+        unsigned long off = strtoul(argv[3], 0, 0);
+        unsigned long len = strtoul(argv[4], 0, 0);
+        int fd = open(dev, O_RDONLY);
+        if (fd < 0) { printf("open-fail\n"); return 0; }
+        uint8_t *b = malloc(len ? len : 1);
+        struct iovec iov[2];
+        size_t half = len / 2;
+        iov[0].iov_base = b;        iov[0].iov_len = half;
+        iov[1].iov_base = b + half; iov[1].iov_len = len - half;
+        ssize_t n = preadv(fd, iov, 2, (off_t)off);
+        if (n != (ssize_t)len) { printf("read-fail:%zd\n", n); return 0; }
+        for (size_t i = 0; i < len; i++) printf("%02x", b[i]);
+        printf("\n");
+        return 0;
+    }
     if ((!strcmp(cmd, "write") || !strcmp(cmd, "writerand")) && argc >= 5) {
         unsigned long off = strtoul(argv[3], 0, 0);
         unsigned long len = strtoul(argv[4], 0, 0);
@@ -103,6 +128,64 @@ int main(int argc, char **argv) {
         const char *nm = errno == ENOSPC ? "ENOSPC" : errno == EIO ? "EIO"
                        : errno == EINVAL ? "EINVAL" : "other";
         printf("fail:%s:%d\n", nm, errno);
+        return 0;
+    }
+    /* Save/verify/restore so the probe leaves the container byte-identical. */
+    if (!strcmp(cmd, "pwritev") && argc >= 5) {
+        unsigned long off = strtoul(argv[3], 0, 0);
+        unsigned long len = strtoul(argv[4], 0, 0);
+        int fd = open(dev, O_RDWR);
+        if (fd < 0) { printf("open-fail\n"); return 0; }
+        uint8_t *old = malloc(len ? len : 1), *b = malloc(len ? len : 1);
+        uint8_t *rb = malloc(len ? len : 1);
+        if (!old || !b || !rb) { printf("alloc-fail\n"); return 0; }
+        if (pread(fd, old, len, (off_t)off) != (ssize_t)len) {
+            printf("save-fail\n"); return 0;
+        }
+        memset(b, 0x5A, len);
+        struct iovec iov[2];
+        size_t half = len / 2;
+        iov[0].iov_base = b;        iov[0].iov_len = half;
+        iov[1].iov_base = b + half; iov[1].iov_len = len - half;
+        ssize_t n = pwritev(fd, iov, 2, (off_t)off);
+        int ok = n == (ssize_t)len &&
+                 pread(fd, rb, len, (off_t)off) == (ssize_t)len &&
+                 !memcmp(rb, b, len);
+        /* restore regardless, so a failure does not poison later checks */
+        (void)pwrite(fd, old, len, (off_t)off);
+        if (ok) { printf("ok\n"); return 0; }
+        const char *nm = errno == ENOSPC ? "ENOSPC" : errno == EIO ? "EIO"
+                       : errno == EINVAL ? "EINVAL" : "other";
+        printf("fail:%s:%d:%zd\n", nm, errno, n);
+        return 0;
+    }
+    /* QEMU takes an OFD write lock on the raw device before opening it.  A
+     * real block device grants it; F_GETLK afterwards must say "unlocked"
+     * (the metadata lock is not another process's byte-range lock). */
+    if (!strcmp(cmd, "lock")) {
+        int fd = open(dev, O_RDWR);
+        if (fd < 0) { printf("open-fail\n"); return 0; }
+        struct flock fl;
+        memset(&fl, 0, sizeof(fl));
+        fl.l_type = F_WRLCK; fl.l_whence = SEEK_SET; fl.l_start = 0; fl.l_len = 0;
+        errno = 0;
+        int r1 = fcntl(fd, F_OFD_SETLK, &fl);
+        int e1 = errno;
+        struct flock got;
+        memset(&got, 0, sizeof(got));
+        got.l_type = F_WRLCK; got.l_whence = SEEK_SET;
+        int r2 = fcntl(fd, F_OFD_GETLK, &got);
+        /* QEMU calls the 64-bit-off_t entry point.  Resolve it at runtime so
+         * this probe also links against libcs that do not export fcntl64;
+         * when it is absent there is nothing to test. */
+        int (*fc64)(int, int, ...) = (int (*)(int, int, ...))
+                                     dlsym(RTLD_DEFAULT, "fcntl64");
+        int r3 = 0, e3 = 0;
+        if (fc64) { errno = 0; r3 = fc64(fd, F_OFD_SETLK, &fl); e3 = errno; }
+        printf("%s:%s:%d:%d:%d\n",
+               (r1 == 0 && r3 == 0) ? "ok" : "set-fail",
+               (r2 == 0 && got.l_type == F_UNLCK) ? "unlocked" : "locked",
+               e1, e3, r2);
         return 0;
     }
     if (!strcmp(cmd, "geo") || !strcmp(cmd, "ident") || !strcmp(cmd, "iomin") ||

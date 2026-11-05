@@ -38,6 +38,12 @@ ck "$(./test/vblk_probe /dev/vda readlink0)" "-1:22" "readlink(bufsiz=0) is EINV
 ck "$(./test/vblk_probe /dev/vda dup2 17)" "-1:9" "dup2 past the fd table is EBADF"
 ck "$(./test/vblk_probe /dev/vda dup2 100000)" "-1:9" "dup2 far past the table is EBADF"
 
+# QEMU's block layer uses preadv/pwritev and takes an OFD image lock; scalar
+# pread/pwrite alone passed tests while every QEMU request failed.
+ck "$(./test/vblk_probe /dev/vda preadv 0 64)" "$(./test/vblk_probe /dev/vda read 0 64)" "preadv matches pread"
+ck "$(./test/vblk_probe /dev/vda pwritev 0 64)" "ok" "pwritev round-trip"
+ck "$(./test/vblk_probe /dev/vda lock)" "ok:unlocked:0:0:0" "OFD write lock granted, F_GETLK says unlocked"
+
 ck "$(./test/vblk_probe /dev/vda read 510 2)" "55aa" "MBR signature"
 ck "$(./test/vblk_probe /dev/vda1 read 1080 2)" "53ef" "ext4 magic @ part1+1024+56"
 P1=$(./test/vblk_probe /dev/vda1 read 2048 16)

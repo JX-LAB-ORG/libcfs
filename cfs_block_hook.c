@@ -19,6 +19,7 @@
 #include <stdarg.h>
 #include <sys/mman.h>
 #include <sys/syscall.h>
+#include <sys/uio.h>
 
 #define _DBG(fmt,...) fprintf(stderr,"[cfs-block] " fmt "\n",##__VA_ARGS__)
 
@@ -302,6 +303,67 @@ ssize_t pwrite(int fd, const void *buf, size_t n, off_t off) {
 }
 ssize_t pwrite64(int fd, const void *b, size_t n, off_t o) { return pwrite(fd, b, n, o); }
 
+/* ── vector I/O ───────────────────────────────────────────────────
+ * These are separate libc entry points: interposing pread()/pwrite() does
+ * not cover a caller that reaches the kernel through preadv()/pwritev().
+ * QEMU's block layer is exactly such a caller (qemu_preadv/qemu_pwritev),
+ * so a device that only implements the scalar forms opens and sizes itself
+ * but every actual request fails.  Serve each iovec through the scalar path
+ * so offsets, partition clamping and short-write accounting stay in one
+ * place. */
+ssize_t preadv(int fd, const struct iovec *iov, int iovcnt, off_t off) {
+    BlkFd *bf = blk_fd_get(fd);
+    if (!bf) {
+        static ssize_t (*_pv)(int, const struct iovec *, int, off_t);
+        LOAD(_pv, "preadv"); return _pv(fd, iov, iovcnt, off);
+    }
+    if (off < 0 || iovcnt < 0) { errno = EINVAL; return -1; }
+    ssize_t total = 0;
+    for (int i = 0; i < iovcnt; i++) {
+        if (!iov[i].iov_len) continue;
+        ssize_t n = pread(fd, iov[i].iov_base, iov[i].iov_len, off + total);
+        if (n < 0) return total ? total : -1;
+        total += n;
+        if ((size_t)n < iov[i].iov_len) break;
+    }
+    return total;
+}
+ssize_t preadv64(int fd, const struct iovec *iov, int iovcnt, off_t off) {
+    return preadv(fd, iov, iovcnt, off);
+}
+ssize_t pwritev(int fd, const struct iovec *iov, int iovcnt, off_t off) {
+    BlkFd *bf = blk_fd_get(fd);
+    if (!bf) {
+        static ssize_t (*_pwv)(int, const struct iovec *, int, off_t);
+        LOAD(_pwv, "pwritev"); return _pwv(fd, iov, iovcnt, off);
+    }
+    if (off < 0 || iovcnt < 0) { errno = EINVAL; return -1; }
+    ssize_t total = 0;
+    for (int i = 0; i < iovcnt; i++) {
+        if (!iov[i].iov_len) continue;
+        ssize_t n = pwrite(fd, iov[i].iov_base, iov[i].iov_len, off + total);
+        if (n < 0) return total ? total : -1;
+        total += n;
+        if ((size_t)n < iov[i].iov_len) break;
+    }
+    return total;
+}
+ssize_t pwritev64(int fd, const struct iovec *iov, int iovcnt, off_t off) {
+    return pwritev(fd, iov, iovcnt, off);
+}
+ssize_t preadv2(int fd, const struct iovec *iov, int iovcnt, off_t off,
+                int flags) {
+    if (blk_fd_get(fd)) return preadv(fd, iov, iovcnt, off);   /* flags: sync */
+    static ssize_t (*_pv2)(int, const struct iovec *, int, off_t, int);
+    LOAD(_pv2, "preadv2"); return _pv2(fd, iov, iovcnt, off, flags);
+}
+ssize_t pwritev2(int fd, const struct iovec *iov, int iovcnt, off_t off,
+                 int flags) {
+    if (blk_fd_get(fd)) return pwritev(fd, iov, iovcnt, off);
+    static ssize_t (*_pwv2)(int, const struct iovec *, int, off_t, int);
+    LOAD(_pwv2, "pwritev2"); return _pwv2(fd, iov, iovcnt, off, flags);
+}
+
 /* ═══════════════════════════════════════════════════════════════
    close / lseek
    ═══════════════════════════════════════════════════════════════ */
@@ -488,12 +550,49 @@ int access(const char *p, int m) {
     if (r < 0) { errno = ENOENT; return -1; }
     LOAD(_ac, "access"); return _ac(p, m);
 }
+/* Advisory-lock commands: the container already takes an exclusive lock, so a
+ * caller's lock succeeds trivially; F_GETLK must report "not locked" rather
+ * than echo the caller's request.  QEMU's image locking is the reason this
+ * matters: on a raw device it takes an OFD write lock before opening, and a
+ * failure there aborts the drive with "Failed to get shared write lock". */
+static int blk_fcntl_locked(int cmd, void *arg) {
+    switch (cmd) {
+    case F_GETLK:
+    case F_OFD_GETLK: {
+        struct flock *fl = arg;
+        if (fl) fl->l_type = F_UNLCK;
+        return 0;
+    }
+    case F_SETLK:
+    case F_SETLKW:
+    case F_OFD_SETLK:
+    case F_OFD_SETLKW:
+        return 0;
+    case F_GETFD: return 0;
+    case F_SETFD: return 0;
+    case F_GETFL: return O_RDWR;
+    case F_SETFL: return 0;
+    default: return 0;
+    }
+}
 int fcntl(int fd, int cmd, ...) {
     BlkFd *bf = blk_fd_get(fd);
     if (!bf) { va_list ap; va_start(ap, cmd); long arg = va_arg(ap, long); va_end(ap);
         LOAD(_fc, "fcntl"); return _fc(fd, cmd, arg); }
+    va_list ap; va_start(ap, cmd); void *arg = va_arg(ap, void *); va_end(ap);
     _DBG("FCNTL fd=%d cmd=%d", fd, cmd);
-    switch (cmd) { case 1: case 2: return 0; case 3: return O_RDWR; case 4: return 0; default: return 0; }
+    return blk_fcntl_locked(cmd, arg);
+}
+/* glibc can route fcntl() to the 64-bit off_t entry point; a preload that
+ * defines only fcntl() then misses the lock commands QEMU sends. */
+int fcntl64(int fd, int cmd, ...) {
+    BlkFd *bf = blk_fd_get(fd);
+    if (!bf) { va_list ap; va_start(ap, cmd); long arg = va_arg(ap, long); va_end(ap);
+        static int (*_fc64)(int, int, ...); LOAD(_fc64, "fcntl64");
+        return _fc64 ? _fc64(fd, cmd, arg) : -1; }
+    va_list ap; va_start(ap, cmd); void *arg = va_arg(ap, void *); va_end(ap);
+    _DBG("FCNTL64 fd=%d cmd=%d", fd, cmd);
+    return blk_fcntl_locked(cmd, arg);
 }
 ssize_t readlink(const char *p, char *b, size_t n) {
     int part = 0; uint64_t pstart = 0, psize = 0;

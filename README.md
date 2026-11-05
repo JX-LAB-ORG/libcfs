@@ -169,6 +169,24 @@ LD_PRELOAD=./cfs_block_hook.so CFS_BLOCK_FILE=disk.cfs CFS_BLOCK_DEV=/dev/vda \
 ./cfs-tool cat disk.cfs @block > disk.img && losetup -f --show disk.img
 ```
 
+QEMU can read a container directly, with no exported image in between:
+
+```sh
+# LD_PRELOAD must be set *for QEMU*, after any timeout/env wrapper has been
+# exec'd away: a wrapper that opens the container first keeps its lock, and
+# QEMU's own open then fails.  The device path need not exist on the host.
+timeout 180 sh -c 'export LD_PRELOAD=$PWD/cfs_block_hook.so \
+  CFS_BLOCK_FILE=disk.cfs CFS_BLOCK_DEV=/dev/cfsdisk CFS_BLOCK_PARTS=1
+  exec qemu-system-x86_64 -m 1024 -machine q35 -display none -serial stdio \
+    -drive if=pflash,format=raw,readonly=on,file=/usr/share/OVMF/OVMF_CODE_4M.fd \
+    -drive if=pflash,format=raw,file=vars.fd \
+    -drive file=/dev/cfsdisk,format=raw,if=virtio,aio=threads'
+```
+
+The hook serves `preadv`/`pwritev` and the OFD image-lock `fcntl`s QEMU
+issues; a live `--uefi --iso-part` disk built from an Alpine ISO boots this
+way to the login prompt.
+
 `./cfs-tool mount disk.cfs /mnt` is a convenience wrapper for the *file*
 hook below (not the block hook): it `chdir`s to the mount point and spawns a
 shell with `LD_PRELOAD=cfs_preload.so` set.
