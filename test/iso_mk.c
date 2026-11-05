@@ -599,3 +599,94 @@ uint8_t *iso_mk_build(const IsoMkEntry *entries, int n,
     *out_sz = img_sz;
     return img;
 }
+
+/* ── El Torito boot catalog (appended to a built image) ────────────
+ * iso_mk_build() always writes the boot record volume descriptor (type 0,
+ * "EL TORITO SPECIFICATION") but leaves its catalog LBA at zero and appends
+ * no catalog.  This completes it without changing any of the volume's
+ * existing sectors: the catalog and images go in sectors the builder did
+ * not use, and only the PVD's volume-space size and the boot record's
+ * catalog pointer are touched. */
+static void le16w(uint8_t *p, uint16_t v) {
+    p[0] = (uint8_t)v; p[1] = (uint8_t)(v >> 8);
+}
+static void le32w(uint8_t *p, uint32_t v) {
+    p[0] = (uint8_t)v; p[1] = (uint8_t)(v >> 8);
+    p[2] = (uint8_t)(v >> 16); p[3] = (uint8_t)(v >> 24);
+}
+
+/* One 32-byte initial/section entry. */
+static void torito_entry(uint8_t *e, const IsoMkBoot *b, uint32_t lba) {
+    memset(e, 0, 32);
+    e[0] = 0x88;                       /* bootable */
+    e[1] = 0x00;                       /* no emulation */
+    le16w(e + 2, 0);                   /* load segment: 0 = 0x07C0 */
+    le16w(e + 6, (uint16_t)(b->image_len / 512));
+    le32w(e + 8, lba);
+}
+
+uint8_t *iso_mk_add_el_torito(uint8_t *img, size_t *sz,
+                              const IsoMkBoot *boots, int n) {
+    /* initial entry + (n-1) 64-byte sections must fit one 2048B catalog */
+    if (!img || !sz || !boots || n < 1 || n > 32) return NULL;
+    if (*sz < 19 * SECT || *sz % SECT) return NULL;
+
+    uint64_t old_sectors = *sz / SECT;
+    uint64_t total = old_sectors + 1;            /* + catalog sector */
+    uint32_t *lba = calloc((size_t)n, sizeof(*lba));
+    if (!lba) return NULL;
+    for (int i = 0; i < n; i++) {
+        if (!boots[i].image || boots[i].image_len == 0 ||
+            boots[i].image_len % 512 || boots[i].image_len / 512 > 0xFFFF) {
+            free(lba);
+            return NULL;
+        }
+        lba[i] = (uint32_t)total;
+        total += (boots[i].image_len + SECT - 1) / SECT;
+    }
+    if (total > 0xFFFFFFFFu) { free(lba); return NULL; }
+
+    uint8_t *ni = realloc(img, (size_t)total * SECT);
+    if (!ni) { free(lba); return NULL; }
+    memset(ni + *sz, 0, (size_t)(total * SECT) - *sz);
+    img = ni;
+    *sz = (size_t)total * SECT;
+
+    /* The catalog is the last sector the old volume did not claim; the boot
+     * record already points at "EL TORITO SPECIFICATION" with LBA 0. */
+    uint32_t cat_lba = (uint32_t)old_sectors;
+    uint8_t *pvd = img + 16 * SECT;
+    put_both32(pvd + 80, (uint32_t)total);       /* volume space size */
+    uint8_t *br = img + 17 * SECT;
+    le32w(br + 0x47, cat_lba);
+
+    uint8_t *cat = img + (uint64_t)cat_lba * SECT;
+    /* Validation entry: header id 1, platform of the initial entry, a
+     * zero 16-bit word checksum and the 0x55AA signature. */
+    memset(cat, 0, 32);
+    cat[0] = 0x01;
+    cat[1] = boots[0].platform;
+    memcpy(cat + 4, "CFS TEST CATALOG", 16);
+    cat[30] = 0x55; cat[31] = 0xAA;
+    uint32_t sum = 0;
+    for (int i = 0; i < 32; i += 2)
+        sum += (uint32_t)cat[i] | ((uint32_t)cat[i + 1] << 8);
+    le16w(cat + 28, (uint16_t)(0u - (sum & 0xFFFFu)));
+
+    /* Initial/default entry, then one section per remaining image.  The
+     * section header's 0x90/0x91 byte says whether another follows. */
+    torito_entry(cat + 32, &boots[0], lba[0]);
+    for (int i = 1; i < n; i++) {
+        uint8_t *h = cat + (size_t)i * 64;
+        h[0] = (uint8_t)(i == n - 1 ? 0x90 : 0x91);
+        h[1] = boots[i].platform;
+        le16w(h + 2, 1);
+        torito_entry(h + 32, &boots[i], lba[i]);
+    }
+
+    for (int i = 0; i < n; i++)
+        memcpy(img + (uint64_t)lba[i] * SECT, boots[i].image,
+               boots[i].image_len);
+    free(lba);
+    return img;
+}

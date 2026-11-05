@@ -80,6 +80,13 @@ typedef struct {
 CfsFat *cfs_fat_open(CFS *c, uint64_t base, uint64_t size, int writable);
 int     cfs_fat_close(CfsFat *f);
 
+/* Stamp directory entries this handle creates or updates with the fixed
+ * POSIX time `t` (encoded as UTC, so the bytes do not depend on TZ) instead
+ * of the wall clock.  A writable-volume image builder uses this to make two
+ * builds of the same content byte-identical; it has no effect on a
+ * read-only handle. */
+void    cfs_fat_set_fixed_time(CfsFat *f, uint32_t t);
+
 /* Capacity in bytes of the data area, and the free part of it. */
 int cfs_fat_statfs(CfsFat *f, uint64_t *total_bytes, uint64_t *free_bytes);
 

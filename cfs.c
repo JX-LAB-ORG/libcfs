@@ -13,6 +13,12 @@
 #include <sys/stat.h>
 #include <sys/file.h>
 
+/* Inode mtime for a handle: the fixed date in reproducible-build mode
+ * (cfs_create_at) or the wall clock for an ordinary container. */
+static uint64_t inode_mtime(const CFS *c) {
+    return c->has_fixed_mtime ? c->fixed_mtime : (uint64_t)time(NULL);
+}
+
 static inline uint16_t rd16(const uint8_t *p) { return (uint16_t)p[0]|((uint16_t)p[1]<<8); }
 static inline uint32_t rd32(const uint8_t *p) { return (uint32_t)p[0]|((uint32_t)p[1]<<8)|((uint32_t)p[2]<<16)|((uint32_t)p[3]<<24); }
 static inline uint64_t rd64(const uint8_t *p) { return (uint64_t)rd32(p)|((uint64_t)rd32(p+4)<<32); }
@@ -528,7 +534,7 @@ int cfs_sync(CFS *c) {
 }
 
 /* ── Create new container ────────────────────────────────── */
-CFS *cfs_create(const char *path) {
+static CFS *create_common(const char *path, uint64_t created_at, int fixed) {
     CFS *c = calloc(1, sizeof(*c)); if(!c)return NULL;
     c->flash_ref = calloc(1, sizeof *c->flash_ref);
     if (!c->flash_ref) { free(c); return NULL; }
@@ -544,7 +550,9 @@ CFS *cfs_create(const char *path) {
     c->part_kind = -1;   /* partition cache starts unparsed */
     memcpy(c->sb.magic, CFS_MAGIC, 8);
     c->sb.version = CFS_VERSION;
-    c->sb.created_at = (uint64_t)time(NULL);
+    c->sb.created_at = created_at;
+    c->fixed_mtime = created_at;
+    c->has_fixed_mtime = fixed;
     c->sb.inode_offset = CFS_SB_REGION;
     c->sb.inode_size = 0;
     /* Both slots start invalid; the first commit writes slot 0 (sb_slot 1 is
@@ -555,6 +563,14 @@ CFS *cfs_create(const char *path) {
     /* Write initial superblock */
     if (cfs_sync(c) != 0) { close(c->fd); free(c->flash_ref); free(c); return NULL; }
     return c;
+}
+
+CFS *cfs_create(const char *path) {
+    return create_common(path, (uint64_t)time(NULL), 0);
+}
+
+CFS *cfs_create_at(const char *path, uint64_t created_at) {
+    return create_common(path, created_at, 1);
 }
 
 int cfs_set_raw(CFS *c) {
@@ -777,7 +793,7 @@ int cfs_add_file(CFS *c, const char *vpath, const void *buf, size_t size) {
     InodeEntry *e=&c->inodes[c->inode_count++];
     memset(e,0,sizeof(*e));
     e->path=strdup(vpath);
-    e->raw.orig_size=size; e->raw.mtime=(uint64_t)time(NULL);
+    e->raw.orig_size=size; e->raw.mtime=inode_mtime(c);
     e->raw.mode=CFS_MODE_FILE; e->raw.path_len=(uint16_t)strlen(vpath);
     if (inode_grow_blocks(e, 1) != 0) { free(e->path); c->inode_count--; free(comp); return -1; }
     e->raw.blocks[0].offset=(uint64_t)write_off;
@@ -1329,7 +1345,7 @@ int cfs_write(CFS *c, const char *path, const void *buf, size_t size) {
             if (!e->path) { c->inode_count--; return -1; }
         } else { free(e->path); e->path = strdup(path); }
         e->raw.orig_size = 0; e->raw.block_count = 0;
-        e->raw.mtime = (uint64_t)time(NULL);
+        e->raw.mtime = inode_mtime(c);
         e->raw.mode = CFS_MODE_FILE;
         e->raw.path_len = (uint16_t)strlen(path);
         inode_clear_blocks(e);
@@ -1473,7 +1489,7 @@ int cfs_write(CFS *c, const char *path, const void *buf, size_t size) {
     c->append_off = cur_off;
 
     e->raw.orig_size   = size;
-    e->raw.mtime       = (uint64_t)time(NULL);
+    e->raw.mtime       = inode_mtime(c);
     e->raw.mode        = CFS_MODE_FILE;
     e->raw.path_len    = (uint16_t)strlen(path);
     e->raw.block_count = n_blocks;
@@ -1530,7 +1546,7 @@ int cfs_mkdir(CFS *c, const char *path) {
     c->inode_count++;
 
     e->raw.orig_size   = 0;
-    e->raw.mtime       = (uint64_t)time(NULL);
+    e->raw.mtime       = inode_mtime(c);
     e->raw.mode        = CFS_MODE_DIR;
     e->raw.path_len    = (uint16_t)strlen(path);
     inode_clear_blocks(e);
@@ -1641,7 +1657,7 @@ int cfs_truncate(CFS *c, const char *path, uint64_t size) {
         c->dt.logical_size = size;
         c->dt_dirty = 1;
         e->raw.orig_size = size;
-        e->raw.mtime = (uint64_t)time(NULL);
+        e->raw.mtime = inode_mtime(c);
         return cfs_sync(c);
     }
 
@@ -1650,7 +1666,7 @@ int cfs_truncate(CFS *c, const char *path, uint64_t size) {
     if (size == 0) {
         e->raw.orig_size   = 0;
         e->raw.block_count = 0;
-        e->raw.mtime       = (uint64_t)time(NULL);
+        e->raw.mtime       = inode_mtime(c);
         inode_clear_blocks(e);
         return cfs_sync(c);
     }
@@ -1668,7 +1684,7 @@ int cfs_truncate(CFS *c, const char *path, uint64_t size) {
             old_total += e->raw.blocks[b].orig_size;
         if (size >= old_total) {
             e->raw.orig_size = size;
-            e->raw.mtime = (uint64_t)time(NULL);
+            e->raw.mtime = inode_mtime(c);
             return cfs_sync(c);
         }
     }
@@ -1746,7 +1762,7 @@ int cfs_truncate(CFS *c, const char *path, uint64_t size) {
 
     e->raw.block_count = keep;
     e->raw.orig_size   = size;
-    e->raw.mtime       = (uint64_t)time(NULL);
+    e->raw.mtime       = inode_mtime(c);
     return cfs_sync(c);
 }
 
@@ -1783,7 +1799,7 @@ int cfs_symlink(CFS *c, const char *target, const char *linkpath) {
     c->append_off = (uint64_t)wo + sl_cl;
 
     e->raw.orig_size   = tl;
-    e->raw.mtime       = (uint64_t)time(NULL);
+    e->raw.mtime       = inode_mtime(c);
     e->raw.mode        = CFS_MODE_SYMLINK;
     e->raw.path_len    = (uint16_t)strlen(linkpath);
     if (inode_grow_blocks(e, 1) != 0) { free(e->path); c->inode_count--; return -1; }
@@ -1841,7 +1857,7 @@ int cfs_rename(CFS *c, const char *oldpath, const char *newpath) {
     e->path = strdup(newpath);
     if (!e->path) return -1;
     e->raw.path_len = (uint16_t)npl;
-    e->raw.mtime    = (uint64_t)time(NULL);
+    e->raw.mtime    = inode_mtime(c);
 
     /* If directory, cascade rename all children */
     if (is_dir) {
@@ -2170,7 +2186,7 @@ static void block_sizefile(CFS *c, uint64_t sz) {
     if(!e) return;
     e->raw.orig_size = sz;
     inode_clear_blocks(e);
-    e->raw.mtime = (uint64_t)time(NULL);
+    e->raw.mtime = inode_mtime(c);
     cfs_sync(c);
 }
 
@@ -3063,7 +3079,7 @@ static InodeEntry *store_ensure(CFS *c) {
     e->path = strdup(CFS_STORE_PATH);
     if (!e->path) { c->inode_count--; return NULL; }
     e->raw.orig_size = 0;
-    e->raw.mtime     = (uint64_t)time(NULL);
+    e->raw.mtime     = inode_mtime(c);
     e->raw.mode      = CFS_MODE_FILE;
     e->raw.path_len  = (uint16_t)strlen(CFS_STORE_PATH);
     c->dirty = 1;      /* the table now has an entry that is not on disk yet */
@@ -3115,7 +3131,7 @@ static int store_append(CFS *c, const uint8_t *buf, size_t len, uint64_t *out_of
     }
     free_pieces(data, cl, ol, nb, nb);
     e->raw.orig_size += len;
-    e->raw.mtime = (uint64_t)time(NULL);
+    e->raw.mtime = inode_mtime(c);
     /* Advance the append cursor past these blocks.  cfs_sync() below flushes
      * other writers (a dirty reference table) through the same cursor, and
      * without this they would land on top of what was just written. */
@@ -3166,7 +3182,7 @@ static int dedup_write_table(CFS *c, InodeEntry *e, const CfsDedupTable *t) {
     free_pieces(data, cl, ol, nb, nb);
     e->raw.orig_size = t->logical_size;
     e->raw.mode      = CFS_MODE_DEDUP;
-    e->raw.mtime     = (uint64_t)time(NULL);
+    e->raw.mtime     = inode_mtime(c);
     /* Only where the table lives changed, not what it says — so a cache
      * holding THIS file's table stays valid.  Dropping it here would free the
      * table out from under a read or write that is midway through it. */
@@ -3576,7 +3592,7 @@ ssize_t cfs_dedup_write(CFS *c, const char *path, const void *vbuf, size_t size,
     e = lu(c, path);
     if (!e) goto rollback;
     if (off + size > e->raw.orig_size) e->raw.orig_size = off + size;
-    e->raw.mtime = (uint64_t)time(NULL);
+    e->raw.mtime = inode_mtime(c);
     c->dt_dirty = 1;
     free(snap);
     return (ssize_t)size;
@@ -3928,7 +3944,7 @@ int cfs_dedup_gc(CFS *c, CfsDedupGcStats *out) {
             s2->raw.blocks = te->raw.blocks;      /* take the compacted blocks */
             s2->raw.block_count = te->raw.block_count;
             s2->raw.orig_size = te->raw.orig_size;
-            s2->raw.mtime = (uint64_t)time(NULL);
+            s2->raw.mtime = inode_mtime(c);
             te->raw.blocks = NULL;                /* old store bytes are orphaned */
             te->raw.block_count = 0;
             /* @store is now a different, shorter stream, so the pending

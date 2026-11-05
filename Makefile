@@ -132,7 +132,13 @@ test/cfs_iso_rr_test: test/cfs_iso_rr_test.c cfs.o cfs_flash.o cfs_part.o cfs_de
 test/cfs_el_torito_test: test/cfs_el_torito_test.c cfs_iso9660.c cfs_iso9660.h
 	cc $(CFLAGS) test/cfs_el_torito_test.c cfs_iso9660.c -o test/cfs_el_torito_test
 
-test: $(OBJS) $(CPENC) test/iso_mk.o test/ext2_read.o test/cfs_part_fix_test test/cfs_iso_rr_test test/cfs_el_torito_test test/cfs_ext4_read_test
+# UEFI install forms (--uefi/--esp/--esp-raw/--root/--iso-part): drives the
+# built cfs-tool and re-reads the result with independent GPT/MBR, FAT and
+# ext4 parsers.
+test/cfs_uefi_install_test: test/cfs_uefi_install_test.c cfs.o cfs_flash.o cfs_part.o cfs_dedup.o cfs_mkfs_ext4.o cfs_ext4_install.o cfs_iso9660.o cfs_fat.o cfs_ext4_fs.o test/iso_mk.o test/ext2_read.o ../libcpool/cpenc.o ../libcpool/bwt.o cfs-tool
+	cc $(CFLAGS) test/cfs_uefi_install_test.c cfs.o cfs_flash.o cfs_part.o cfs_dedup.o cfs_mkfs_ext4.o cfs_ext4_install.o cfs_iso9660.o cfs_fat.o cfs_ext4_fs.o test/iso_mk.o test/ext2_read.o ../libcpool/cpenc.o ../libcpool/bwt.o -lm -o test/cfs_uefi_install_test
+
+test: $(OBJS) $(CPENC) test/iso_mk.o test/ext2_read.o test/cfs_part_fix_test test/cfs_iso_rr_test test/cfs_el_torito_test test/cfs_ext4_read_test test/cfs_uefi_install_test
 	cc $(CFLAGS) test/cfs_test.c cfs.o cfs_flash.o cfs_dedup.o ../libcpool/cpenc.o ../libcpool/bwt.o -lm -o test/cfs_test
 	./test/cfs_test
 	@echo "=== cfs_rw_test ==="
@@ -169,6 +175,8 @@ test: $(OBJS) $(CPENC) test/iso_mk.o test/ext2_read.o test/cfs_part_fix_test tes
 	./test/cfs_install_test
 	@echo "=== cfs_ext4_read_test ==="
 	./test/cfs_ext4_read_test
+	@echo "=== cfs_uefi_install_test ==="
+	./test/cfs_uefi_install_test
 	@echo "=== cfs_iso_rr_test ==="
 	./test/cfs_iso_rr_test
 	@echo "=== cfs_el_torito_test ==="
@@ -281,7 +289,7 @@ clean:
 	rm -f $(OBJS) cfs_seal.o cfs_preload.o cfs_preload.so cfs-tool cfs_block_hook.so cfs-fuse
 	rm -f test/iso_mk.o test/ext2_read.o test/vblk_probe test/iso_gen
 	rm -f test/cfs_regress_test test/cfs_fixA_test test/cfs_crash_test test/cfs_part_fix_test test/cfs_test test/cfs_rw_test test/cfs_dir_test test/cfs_new_test test/cfs_compact_test test/cfs_block_test test/cfs_block_trace_test test/cfs_part_test test/cfs_stress_test test/vblk_probe
-	rm -f test/cfs_iso_rr_test test/cfs_install_test test/cfs_el_torito_test test/cfs_fat_test
+	rm -f test/cfs_iso_rr_test test/cfs_install_test test/cfs_el_torito_test test/cfs_fat_test test/cfs_uefi_install_test
 	rm -f test/cfs_exfat_test test/cfs_ext4_read_test
 	rm -f test/cfs_flash_test
 	rm -f test/cfs_dedup_test test/cfs_dedup_write_test test/cfs_dedup_writepath_test test/cfs_dedup_codec_test

@@ -36,4 +36,27 @@ typedef struct {
 uint8_t *iso_mk_build(const IsoMkEntry *entries, int n,
                       const char *vol_id, size_t *out_sz);
 
+/* One El Torito boot image to attach to an image built by iso_mk_build().
+ * image_len is the image's byte length; the catalog's sector count is in
+ * 512-byte units, so it must be a multiple of 512 and at most 0xFFFF
+ * sectors (just under 32MiB).  platform is an El Torito platform id
+ * (0x00 x86 BIOS, 0xEF EFI, ...); the first entry becomes the catalog's
+ * initial/default entry and gives the validation entry its platform. */
+typedef struct {
+    const uint8_t *image;
+    size_t         image_len;
+    uint8_t        platform;
+} IsoMkBoot;
+
+/* Append an El Torito boot catalog (validation entry + initial entry, then
+ * one section per remaining image) and the boot images themselves to an
+ * image returned by iso_mk_build().  The catalog goes in the first free
+ * 2048-byte sector after the built volume; each image starts on a sector
+ * boundary.  The PVD's volume-space size and the boot record's catalog LBA
+ * are updated.  Returns the (possibly reallocated) image and updates *sz;
+ * on failure returns NULL and leaves *img untouched (realloc semantics —
+ * the caller still owns the original buffer). */
+uint8_t *iso_mk_add_el_torito(uint8_t *img, size_t *sz,
+                              const IsoMkBoot *boots, int n);
+
 #endif

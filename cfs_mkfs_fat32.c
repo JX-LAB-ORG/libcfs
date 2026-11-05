@@ -59,6 +59,23 @@ int cfs_mkfs_fat32(CFS *c, uint64_t disk_sz) {
 }
 
 int cfs_mkfs_fat32_at(CFS *c, uint64_t base_off, uint64_t size) {
+    return cfs_mkfs_fat32_at_time(c, base_off, size, (uint32_t)time(NULL));
+}
+
+/* Volume id: derived from the caller's timestamp and the volume's geometry.
+ * It used to be time(NULL) ^ getpid(), so two installs of one ISO produced
+ * different bytes in the ESP even though everything else was reproducible.
+ * Mixing the geometry in keeps distinct volumes distinct. */
+static uint32_t fat_vol_id(uint32_t t, uint64_t base_off, uint64_t size) {
+    uint32_t v = t;
+    v ^= (uint32_t)(base_off / FAT_SECTOR) * 2654435761u;
+    v ^= (uint32_t)(size / FAT_SECTOR) * 2246822519u;
+    v ^= v >> 16;
+    return v ? v : 1;
+}
+
+int cfs_mkfs_fat32_at_time(CFS *c, uint64_t base_off, uint64_t size,
+                           uint32_t t) {
     if (!c || size < FAT_MIN_SIZE) return -1;
     if (base_off % FAT_SECTOR) return -1;
     /* Capacity first: cfs_block_write refuses anything past the declared
@@ -120,7 +137,7 @@ int cfs_mkfs_fat32_at(CFS *c, uint64_t base_off, uint64_t size) {
     le16((uint8_t *)&b->backup_boot, FAT_BACKUP);
     b->drive_num = 0x80;
     b->sig = 0x29;
-    le32((uint8_t *)&b->vol_id, (uint32_t)(time(NULL) ^ (uint32_t)getpid()));
+    le32((uint8_t *)&b->vol_id, fat_vol_id(t, base_off, size));
     /* 11 bytes, space padded, no NUL — a trailing NUL makes fsck declare the
      * label invalid, and the root directory must carry the same label. */
     static const char label[11] = { 'C','F','S','-','D','I','S','K',' ',' ',' ' };

@@ -303,7 +303,8 @@ static int esp_walk(CfsFat *f, const char *dir, EspEnt **arr, int *n, int *cap) 
 }
 
 static int esp_build_from_image(CFS *c, const uint8_t *img, size_t len,
-                                uint64_t base, uint64_t size) {
+                                uint64_t base, uint64_t size,
+                                uint32_t vol_time) {
     /* Stage the image where the ESP will be so the driver can read it. */
     if (cfs_block_write(c, img, len, (off_t)base) != 0) return -1;
     CfsFat *r = cfs_fat_open(c, base, len, 0);
@@ -314,9 +315,12 @@ static int esp_build_from_image(CFS *c, const uint8_t *img, size_t len,
     cfs_fat_close(r);
     if (rc != 0 || n == 0) { rc = -1; goto out; }
 
-    if (cfs_mkfs_fat32_at(c, base, size) != 0) { rc = -1; goto out; }
+    if (cfs_mkfs_fat32_at_time(c, base, size, vol_time) != 0) { rc = -1; goto out; }
     CfsFat *w = cfs_fat_open(c, base, size, 1);
     if (!w) { rc = -1; goto out; }
+    /* Directory entries take the same fixed date as the volume: without
+     * this, two installs of one ISO differ in the ESP's file timestamps. */
+    cfs_fat_set_fixed_time(w, vol_time);
     rc = 0;
     for (int i = 0; i < n && rc == 0; i++) {
         int r2 = ents[i].is_dir
@@ -1050,6 +1054,17 @@ int main(int argc, char *argv[]) {
         if (fread(iso, 1, (size_t)isz, f) != (size_t)isz) { fprintf(stderr, "install: read %s failed\n", iso_path); free(iso); fclose(f); return 1; }
         fclose(f);
 
+        /* The ISO's volume date is the timestamp for everything the install
+         * derives: the ext4 filesystem, the ESP's FAT volume id and the
+         * container's own creation time.  Installing one ISO twice must
+         * produce identical bytes, and a wall-clock timestamp would make
+         * even two back-to-back runs differ. */
+        uint32_t iso_time = 0;
+        {
+            IsoFs *vf = iso9660_open(iso, (size_t)isz);
+            if (vf) { iso_time = iso9660_volume_time(vf); iso9660_close(vf); }
+        }
+
         /* Work out the live layout before creating the output: a size error
          * must not leave a half-built image behind. */
         uint64_t sys_start = 0, sys_sz = disk_sz, per_start = 0, per_sz = 0;
@@ -1178,7 +1193,7 @@ int main(int argc, char *argv[]) {
         if (!tmpout) { free(iso); return 1; }
         snprintf(tmpout, olen + 32, "%s.tmp.%ld", out, (long)getpid());
         unlink(tmpout);
-        CFS *c = cfs_create(tmpout);
+        CFS *c = cfs_create_at(tmpout, iso_time);
         if (!c) {
             fprintf(stderr, "install: cannot create %s: %s\n", out, strerror(errno));
             free(tmpout); free(iso); return 1;
@@ -1254,7 +1269,8 @@ int main(int argc, char *argv[]) {
              * the ESP still boots. */
             int built = 0;
             if (!esp_raw && esp_len >= (33ULL << 20))
-                built = esp_build_from_image(c, efi_img, efi_len, esp_start, esp_len) == 0;
+                built = esp_build_from_image(c, efi_img, efi_len, esp_start,
+                                             esp_len, iso_time) == 0;
             if (built) {
                 printf("cfs: ESP %llu MB, FAT32, populated from the ISO's EFI image\n",
                        (unsigned long long)(esp_len >> 20));

@@ -33,6 +33,12 @@ struct CFS {
     InodeEntry   *inodes;
     uint32_t      inode_count;
 
+    /* Reproducible-build mode (cfs_create_at): every inode mtime written by
+     * this handle is fixed_mtime instead of the wall clock.  A container
+     * created with the clock (cfs_create) has has_fixed_mtime == 0. */
+    uint64_t      fixed_mtime;
+    int           has_fixed_mtime;
+
     /* ── Crash-consistency state ──────────────────────────────────
      * Two superblock slots, each in its own 512-byte sector: slot 0 at 0,
      * slot 1 at CFS_SB_SLOT_SIZE.  sb_slot is the slot written last (the

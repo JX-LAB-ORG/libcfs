@@ -230,6 +230,11 @@ int     cfs_mkfs_ext4_install(CFS *cfs, uint64_t base_off, uint64_t size,
                               const uint8_t *iso_img, size_t iso_sz);
 int     cfs_mkfs_fat32(CFS *cfs, uint64_t disk_sz);
 int     cfs_mkfs_fat32_at(CFS *cfs, uint64_t base_off, uint64_t size);
+/* Same, with the volume id derived from `t` and the geometry instead of the
+ * clock and pid: the installer passes the ISO's volume date so building the
+ * ESP twice from one ISO produces byte-identical bytes. */
+int     cfs_mkfs_fat32_at_time(CFS *cfs, uint64_t base_off, uint64_t size,
+                               uint32_t t);
 int     cfs_mkfs_exfat(CFS *cfs, uint64_t disk_sz);
 int     cfs_mkfs_exfat_at(CFS *cfs, uint64_t base_off, uint64_t size);
 /* Same, with sectors-per-cluster forced (0 = choose by volume size). */
@@ -307,6 +312,14 @@ int    cfs_set_batch(CFS *cfs, int on);
 
 /* ─── Batch creation (build container from scratch) ──────────── */
 CFS   *cfs_create(const char *path);
+/* Same, with the superblock's creation timestamp chosen by the caller
+ * instead of the clock.  Every inode mtime this handle writes is fixed to
+ * the same value too, including superseded copies of the metadata the
+ * container keeps after a crash (the bytes stay), so two builds driven
+ * through cfs_create_at() are byte-identical containers, not just disks.
+ * The installer passes the ISO's volume date; cfs_create() keeps the wall
+ * clock. */
+CFS   *cfs_create_at(const char *path, uint64_t created_at);
 /* Mark a container as RAW (uncompressed) and persist it in the
  * superblock.  Must be called on a fresh container before writing data;
  * afterwards every open() of the file enters uncompressed mode

@@ -74,6 +74,11 @@ struct CfsFat {
     uint64_t base, size;
     int      writable;
 
+    /* Optional fixed timestamp for entries written through this handle (see
+     * cfs_fat_set_fixed_time).  has_fixed_time == 0 means the wall clock. */
+    uint32_t fixed_time;
+    int      has_fixed_time;
+
     /* Geometry, all from the BPB. */
     uint32_t bps;          /* bytes per sector */
     uint32_t spc;          /* sectors per cluster */
@@ -579,10 +584,15 @@ static int fat_free_chain(CfsFat *f, uint32_t first) {
 }
 
 /* ── timestamps ─────────────────────────────────────────────── */
-static void fat_now(uint16_t *date, uint16_t *ftime) {
-    time_t now = time(NULL);
+static void fat_now(const CfsFat *f, uint16_t *date, uint16_t *ftime) {
+    time_t now = f->has_fixed_time ? (time_t)f->fixed_time : time(NULL);
     struct tm tmv;
-    if (!localtime_r(&now, &tmv)) { *date = 0; *ftime = 0; return; }
+    /* A fixed timestamp is encoded as UTC so the same image built under two
+     * different TZ settings stays byte-identical; ordinary writes keep the
+     * local-time convention the on-disk format is normally read with. */
+    int ok = f->has_fixed_time ? gmtime_r(&now, &tmv) != NULL
+                               : localtime_r(&now, &tmv) != NULL;
+    if (!ok) { *date = 0; *ftime = 0; return; }
     int y = tmv.tm_year + 1900;
     if (y < 1980) y = 1980;
     if (y > 2107) y = 2107;
@@ -1283,10 +1293,11 @@ static int make_short(CfsFat *f, uint32_t dir, const char *name,
     return -1;
 }
 
-static void build_raw(uint8_t raw[32], const uint8_t sn[11], uint8_t attr,
-                      uint8_t ntres, uint32_t cluster, uint32_t size) {
+static void build_raw(CfsFat *f, uint8_t raw[32], const uint8_t sn[11],
+                      uint8_t attr, uint8_t ntres, uint32_t cluster,
+                      uint32_t size) {
     uint16_t d, t;
-    fat_now(&d, &t);
+    fat_now(f, &d, &t);
     memset(raw, 0, 32);
     memcpy(raw, sn, 11);
     raw[11] = attr;
@@ -1319,7 +1330,7 @@ static int dir_add_entry(CfsFat *f, uint32_t dir, const char *name,
     if (make_short(f, dir, name, sn, &ntres, &need_lfn) != 0) return -1;
 
     uint8_t raws[32];
-    build_raw(raws, sn, attr, ntres, cluster, size);
+    build_raw(f, raws, sn, attr, ntres, cluster, size);
 
     uint8_t lfns[20 * 32];
     int nlfn = 0;
@@ -1532,7 +1543,7 @@ static int file_commit(CfsFatFile *fh) {
     wr16(raw + 20, (uint16_t)(fh->first_cluster >> 16));
     wr16(raw + 26, (uint16_t)fh->first_cluster);
     wr32(raw + 28, (uint32_t)fh->size);
-    fat_now(&d, &t);
+    fat_now(f, &d, &t);
     wr16(raw + 22, t);
     wr16(raw + 24, d);
     if (fs_write(f, fh->ent_off, raw, 32) != 0) return -1;
@@ -1847,6 +1858,12 @@ fail:
     return NULL;
 }
 
+void cfs_fat_set_fixed_time(CfsFat *f, uint32_t t) {
+    if (!f) return;
+    f->fixed_time = t;
+    f->has_fixed_time = 1;
+}
+
 int cfs_fat_close(CfsFat *f) {
     if (!f) return 0;
     int rc = 0;
@@ -1947,10 +1964,10 @@ int cfs_fat_mkdir(CfsFat *f, const char *path) {
     static const uint8_t dot[11] = { '.', ' ', ' ', ' ', ' ', ' ', ' ', ' ', ' ', ' ', ' ' };
     static const uint8_t dotdot[11] = { '.', '.', ' ', ' ', ' ', ' ', ' ', ' ', ' ', ' ', ' ' };
     uint8_t raw[32];
-    build_raw(raw, dot, FAT_ATTR_DIR, 0, cl, 0);
+    build_raw(f, raw, dot, FAT_ATTR_DIR, 0, cl, 0);
     memcpy(buf, raw, 32);
     uint32_t up = (parent.cluster == f->root_cluster) ? 0 : parent.cluster;
-    build_raw(raw, dotdot, FAT_ATTR_DIR, 0, up, 0);
+    build_raw(f, raw, dotdot, FAT_ATTR_DIR, 0, up, 0);
     memcpy(buf + 32, raw, 32);
     int rc = fs_write(f, cluster_off(f, cl), buf, f->cluster_size);
     free(buf);
