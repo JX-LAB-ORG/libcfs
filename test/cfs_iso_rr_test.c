@@ -170,7 +170,7 @@ static double now_s(void) {
  * root extent. */
 static void case_dir_cycle(void) {
     uint8_t d[32]; memset(d, 'Z', sizeof d);
-    IsoMkEntry e[] = {{"A.BIN", d, sizeof d, 0}};
+    IsoMkEntry e[] = {{.path = "A.BIN", .data = d, .len = sizeof d}};
     size_t isz; uint8_t *img = build(e, 1, &isz);
     uint32_t rext, rsz; root_dir(img, &rext, &rsz);
     size_t off; int len = find_rec(img, isz, rext, rsz, "A.BIN;1", &off);
@@ -196,7 +196,7 @@ static void case_dir_cycle(void) {
 /* A non-cyclic chain: each directory has one child directory. */
 static void case_dir_chain(int n) {
     uint8_t d[8]; memset(d, 'C', 8);
-    IsoMkEntry e[] = {{"A.BIN", d, sizeof d, 0}};
+    IsoMkEntry e[] = {{.path = "A.BIN", .data = d, .len = sizeof d}};
     size_t isz; uint8_t *img = build(e, 1, &isz);
     uint32_t rext, rsz; root_dir(img, &rext, &rsz);
     size_t off; int len = find_rec(img, isz, rext, rsz, "A.BIN;1", &off);
@@ -243,7 +243,7 @@ static void case_dir_ordinary(void) {
     }
     strncat(path, "f.bin", sizeof(path) - strlen(path) - 1);
     uint8_t d[4] = {1, 2, 3, 4};
-    IsoMkEntry e[] = {{path, d, sizeof d, 0}};
+    IsoMkEntry e[] = {{.path = path, .data = d, .len = sizeof d}};
     size_t isz; uint8_t *img = build(e, 1, &isz);
     IsoFs *fs = iso9660_open(img, isz);
     CHECK(fs != NULL, "f1 ordinary: open returned NULL");
@@ -307,8 +307,8 @@ static void case_bad_base_id(const char *id) {
     uint8_t d1[16], d2[16];
     memset(d1, '1', sizeof d1); memset(d2, '2', sizeof d2);
     IsoMkEntry e[] = {
-        {"a/x",   d1, sizeof d1, 0},
-        {"y.bin", d2, sizeof d2, 0},
+        {.path = "a/x", .data = d1, .len = sizeof d1},
+        {.path = "y.bin", .data = d2, .len = sizeof d2},
     };
     size_t isz; uint8_t *img = build(e, 2, &isz);
     uint32_t rext, rsz; root_dir(img, &rext, &rsz);
@@ -518,7 +518,7 @@ static void case_long_link(int ncomp) {
 /* ── f7: Rock Ridge requires SP ────────────────────────────── */
 static void case_no_sp(void) {
     uint8_t d[16]; memset(d, 'N', sizeof d);
-    IsoMkEntry e[] = {{"orig.bin", d, sizeof d, 0}};
+    IsoMkEntry e[] = {{.path = "orig.bin", .data = d, .len = sizeof d}};
     size_t isz; uint8_t *img = build(e, 1, &isz);
     uint32_t rext, rsz; root_dir(img, &rext, &rsz);
     size_t off; int len = find_rec(img, isz, rext, rsz, "ORIG.BIN;1", &off);
@@ -561,8 +561,8 @@ static void case_multi_open_end(void) {
     uint8_t a[3000], b[8];
     memset(a, 'A', sizeof a); memset(b, 'B', sizeof b);
     IsoMkEntry e[] = {
-        {"one.bin", a, sizeof a, 1},
-        {"two.bin", b, sizeof b, 0},
+        {.path = "one.bin", .data = a, .len = sizeof a, .multiextent = 1},
+        {.path = "two.bin", .data = b, .len = sizeof b},
     };
     size_t isz; uint8_t *img = build(e, 2, &isz);
     uint32_t rext, rsz; root_dir(img, &rext, &rsz);
@@ -593,7 +593,7 @@ static void case_multi_open_end(void) {
  *     or valid but not adjacent to the first segment */
 static void case_multi_bad_cont(int outside) {
     uint8_t a[3000]; memset(a, 'A', sizeof a);
-    IsoMkEntry e[] = {{"one.bin", a, sizeof a, 1}};
+    IsoMkEntry e[] = {{.path = "one.bin", .data = a, .len = sizeof a, .multiextent = 1}};
     size_t isz; uint8_t *img = build(e, 1, &isz);
     uint32_t rext, rsz; root_dir(img, &rext, &rsz);
     size_t off; int len = find_rec(img, isz, rext, rsz, "ONE.BIN;1", &off);

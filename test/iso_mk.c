@@ -445,6 +445,14 @@ static int pt_record(IsoNode *n, uint8_t *rec, int big_endian, int parent_id) {
     return 8 + (int)((nl + 1) & ~1u);
 }
 
+/* add delta to every node's extent (and continuation/second segments) */
+static void shift_extents(IsoNode *n, uint64_t delta) {
+    n->extent += delta;
+    if (!n->is_dir && n->is_multi) n->seg2_extent += delta;
+    if (n->ce_name) n->ce_extent += delta;
+    for (int i = 0; i < n->nkids; i++) shift_extents(n->kids[i], delta);
+}
+
 uint8_t *iso_mk_build(const IsoMkEntry *entries, int n,
                       const char *vol_id, size_t *out_sz) {
     int rr_any = 0;
@@ -539,18 +547,12 @@ uint8_t *iso_mk_build(const IsoMkEntry *entries, int n,
     size_t pt_sectors = (ptlen[0] + SECT - 1) / SECT;
     if (pt_sectors == 0) pt_sectors = 1;
 
-    /* shift data area after the path tables */
+    /* shift data area after the path tables.  This used to push every node
+     * onto a fixed stk[1024]; a directory with more than ~1000 files
+     * overflowed it and took the return address with it.  Depth is bounded
+     * by the tree, so recurse instead of keeping a work stack. */
     uint64_t data_start = 19 + 2 * pt_sectors;
-    {
-        IsoNode *stk[1024]; int sp = 0; stk[sp++] = root;
-        while (sp) {
-            IsoNode *x = stk[--sp];
-            x->extent += data_start;
-            if (!x->is_dir && x->is_multi) x->seg2_extent += data_start;
-            if (x->ce_name) x->ce_extent += data_start;
-            for (int i = 0; i < x->nkids; i++) stk[sp++] = x->kids[i];
-        }
-    }
+    shift_extents(root, data_start);
 
     uint64_t total_sectors = data_start + maxsector;
     size_t img_sz = (size_t)total_sectors * SECT;

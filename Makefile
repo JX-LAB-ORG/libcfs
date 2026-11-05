@@ -165,7 +165,7 @@ test: $(OBJS) $(CPENC) test/iso_mk.o test/ext2_read.o test/cfs_part_fix_test tes
 	cc $(CFLAGS) test/cfs_exfat_test.c cfs.o cfs_flash.o cfs_dedup.o cfs_mkfs_exfat.o cfs_exfat_fs.o ../libcpool/cpenc.o ../libcpool/bwt.o -lm -o test/cfs_exfat_test
 	./test/cfs_exfat_test
 	@echo "=== cfs_install_test ==="
-	cc $(CFLAGS) test/cfs_install_test.c cfs.o cfs_flash.o cfs_part.o cfs_dedup.o cfs_mkfs_ext4.o cfs_ext4_install.o cfs_iso9660.o test/iso_mk.o test/ext2_read.o ../libcpool/cpenc.o ../libcpool/bwt.o -lm -o test/cfs_install_test
+	cc $(CFLAGS) test/cfs_install_test.c cfs.o cfs_flash.o cfs_part.o cfs_dedup.o cfs_mkfs_ext4.o cfs_ext4_install.o cfs_ext4_fs.o cfs_iso9660.o test/iso_mk.o test/ext2_read.o ../libcpool/cpenc.o ../libcpool/bwt.o -lm -o test/cfs_install_test
 	./test/cfs_install_test
 	@echo "=== cfs_ext4_read_test ==="
 	./test/cfs_ext4_read_test

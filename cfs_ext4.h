@@ -198,3 +198,15 @@ typedef struct __attribute__((packed)) {
 #define EXT4_FT_DIR      2
 #define EXT4_FT_REG      1
 #define EXT4_FT_SYMLINK  7
+
+/* Build an inode exactly as cfs_mkfs_ext4_install() does.  Exposed so the
+ * install test can check the 64-bit size fields and the depth-1 extent root
+ * without building a multi-gigabyte ISO.  `nr` runs rblk/rlen are in logical
+ * order; when nleaf > 0, leaves[] names that many already-written leaf
+ * blocks and the inode becomes a depth-1 root.  nblk is the file's data-block
+ * count. */
+void cfs_ext4_install_encode_inode(Ext4Inode *in, uint16_t mode, uint32_t uid,
+                                   uint32_t gid, uint64_t size, uint32_t nblk,
+                                   const uint32_t *rblk, const uint32_t *rlen,
+                                   int nr, const uint32_t *leaves, int nleaf,
+                                   uint16_t links, uint32_t mtime);

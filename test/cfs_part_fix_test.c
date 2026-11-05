@@ -500,7 +500,7 @@ static void test_mkfs_install_pn(void) {
     /* install -p 2 must install into partition 2 */
     uint8_t data[4096];
     for (size_t i = 0; i < sizeof(data); i++) data[i] = (uint8_t)(i * 13 + 7);
-    IsoMkEntry ent[] = { { "FW.BIN", data, sizeof(data), 0 } };
+    IsoMkEntry ent[] = { { .path = "FW.BIN", .data = data, .len = sizeof(data) } };
     size_t isz = 0;
     uint8_t *iso = iso_mk_build(ent, 1, "CFSTEST", &isz);
     CHECK(iso != NULL && isz > 0, "build ISO");
@@ -534,7 +534,7 @@ static int file_exists(const char *p) { return access(p, F_OK) == 0; }
 static size_t write_test_iso(const char *dst) {
     static uint8_t data[4096];
     for (size_t i = 0; i < sizeof(data); i++) data[i] = (uint8_t)(i * 13 + 7);
-    IsoMkEntry ent[] = { { "FW.BIN", data, sizeof(data), 0 } };
+    IsoMkEntry ent[] = { { .path = "FW.BIN", .data = data, .len = sizeof(data) } };
     size_t isz = 0;
     uint8_t *iso = iso_mk_build(ent, 1, "CFSTEST", &isz);
     if (!iso) return 0;
