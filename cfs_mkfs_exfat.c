@@ -3,11 +3,13 @@
  * table and the root directory straight through the block device. */
 
 #include "cfs.h"
+#include "cfs_mkfs_diag.h"
 #include <string.h>
 #include <stdlib.h>
 #include <stdio.h>
 #include <time.h>
 #include <unistd.h>
+#include <errno.h>
 
 #define EXFAT_SECTOR    512
 /* The two boot regions together are 24 sectors: each is 12 — boot sector,
@@ -64,7 +66,7 @@ static uint32_t exfat_checksum(const uint8_t *p, size_t n, int skip_boot) {
  * sector short cannot hold the cluster table; one that is too long carries
  * entries for clusters that do not exist. */
 static int exfat_layout(uint64_t vol_sects, uint32_t spc,
-                        uint32_t *fat_len, uint32_t *clu_count) {
+                        uint64_t *fat_len, uint64_t *clu_count) {
     const uint64_t per_sector = EXFAT_SECTOR / EXFAT_FAT_ENTRY;   /* 128 */
     if (spc == 0 || vol_sects <= EXFAT_FAT_OFF + 1) return -1;
     uint64_t room = vol_sects - EXFAT_FAT_OFF;
@@ -74,8 +76,11 @@ static int exfat_layout(uint64_t vol_sects, uint32_t spc,
         if (l <= 0 || (uint64_t)l >= room) continue;
         uint64_t c = (room - (uint64_t)l) / spc;
         if ((c + 2 + per_sector - 1) / per_sector != (uint64_t)l) continue;
-        *fat_len = (uint32_t)l;
-        *clu_count = (uint32_t)c;
+        /* Keep the un-truncated values: the caller has to reject a cluster
+         * count past the 32-bit window before it is narrowed, or an 18EB
+         * request wraps to a plausible-looking small count. */
+        *fat_len = (uint64_t)l;
+        *clu_count = c;
         return 0;
     }
     return -1;
@@ -105,15 +110,36 @@ int cfs_mkfs_exfat_at(CFS *c, uint64_t base_off, uint64_t size) {
  * 512-byte cluster) pass 1 explicitly; exFAT itself has no minimum. */
 int cfs_mkfs_exfat_at_spc(CFS *c, uint64_t base_off, uint64_t size,
                           uint32_t spc_req) {
-    if (!c || base_off % EXFAT_SECTOR) return -1;
-    /* Capacity first: cfs_block_write refuses anything past the declared
-     * size, so the formatter must declare it before it writes. */
-    /* Grow to fit, but never pass a size below the current capacity: resize
-     * is grow-only (a smaller request is refused), and the caller may have
-     * declared a device slightly larger than this partition — the GPT tail
-     * reserves 34 sectors for the backup table. */
-    if (cfs_block_size(c) < base_off + size &&
-        cfs_block_resize(c, base_off + size) != 0) return -1;
+    if (!c) { errno = EINVAL; CFS_MKFS_MSG("exfat", "no container\n"); return -1; }
+    if (base_off % EXFAT_SECTOR) {
+        errno = EINVAL;
+        CFS_MKFS_MSG("exfat", "partition start must be %u-byte aligned: "
+                     "have offset %llu\n", EXFAT_SECTOR,
+                     (unsigned long long)base_off);
+        return -1;
+    }
+    /* SectorsPerClusterShift is a shift, so the value has to be a power of
+     * two; a non-power request (3) would otherwise be encoded as shift 1
+     * while the layout used 3-sector clusters. */
+    if (spc_req > EXFAT_MAX_SPC) {
+        errno = EINVAL;
+        cfs_mkfs_need_have("exfat", "sectors per cluster exceed the 32 MiB cluster limit",
+                           EXFAT_MAX_SPC, "sectors", spc_req, "sectors");
+        return -1;
+    }
+    if (spc_req && (spc_req & (spc_req - 1))) {
+        errno = EINVAL;
+        CFS_MKFS_MSG("exfat", "sectors per cluster must be a power of two: "
+                     "have %u (allowed: 1, 2, 4, ... %u)\n",
+                     spc_req, EXFAT_MAX_SPC);
+        return -1;
+    }
+    if (base_off > UINT64_MAX - size) {
+        errno = EFBIG;
+        cfs_mkfs_need_have("exfat", "partition start plus size overflows",
+                           UINT64_MAX - base_off, "bytes", size, "bytes");
+        return -1;
+    }
 
     uint64_t total_sects = size / EXFAT_SECTOR;
 
@@ -125,16 +151,28 @@ int cfs_mkfs_exfat_at_spc(CFS *c, uint64_t base_off, uint64_t size,
     uint32_t spc = spc_req ? spc_req :
                    total_sects < 256ull * 1024 * 1024 / EXFAT_SECTOR ? 8 :
                    total_sects < 32ull * 1024 * 1024 * 1024 / EXFAT_SECTOR ? 64 : 256;
-    if (spc > EXFAT_MAX_SPC) return -1;
-    uint32_t fat_len = 0, clu_count = 0;
+    if (spc > EXFAT_MAX_SPC) {
+        errno = EINVAL;
+        cfs_mkfs_need_have("exfat", "sectors per cluster exceed the 32 MiB cluster limit",
+                           EXFAT_MAX_SPC, "sectors", spc, "sectors");
+        return -1;
+    }
+    uint64_t fat_len = 0, clu_count = 0;
     for (;;) {
         if (exfat_layout(total_sects, spc, &fat_len, &clu_count) == 0) {
             if (clu_count == 0) {
                 if (spc > 1) { spc >>= 1; continue; }
+                errno = ENOSPC;
+                cfs_mkfs_need_have("exfat", "volume leaves room for no clusters",
+                                   1, "cluster", 0, "clusters");
                 return -1;
             }
             if (clu_count > EXFAT_MAX_CLUSTERS) {
                 if (spc < EXFAT_MAX_SPC) { spc <<= 1; continue; }
+                errno = EFBIG;
+                cfs_mkfs_need_have("exfat", "cluster count exceeds the 32-bit window",
+                                   EXFAT_MAX_CLUSTERS, "clusters",
+                                   clu_count, "clusters");
                 return -1;
             }
             break;
@@ -142,6 +180,9 @@ int cfs_mkfs_exfat_at_spc(CFS *c, uint64_t base_off, uint64_t size,
         /* No solution at all means the volume is too small for even a
          * 512-byte cluster, and a larger cluster only makes it worse. */
         if (spc > 1) { spc >>= 1; continue; }
+        errno = ENOSPC;
+        cfs_mkfs_need_have("exfat", "volume too small for the boot region and FAT",
+                           EXFAT_FAT_OFF + 2, "sectors", total_sects, "sectors");
         return -1;
     }
 
@@ -156,7 +197,31 @@ int cfs_mkfs_exfat_at_spc(CFS *c, uint64_t base_off, uint64_t size,
     const uint32_t upcase_start = bitmap_start + bitmap_clus;
     const uint32_t root_start   = upcase_start + upcase_clus;
     const uint32_t used_clus    = bitmap_clus + upcase_clus + 1;
-    if (used_clus > clu_count) return -1;
+    if (used_clus > clu_count) {
+        errno = ENOSPC;
+        cfs_mkfs_need_have("exfat",
+                           "cluster heap cannot hold the allocation bitmap, "
+                           "up-case table and root directory",
+                           used_clus, "clusters", clu_count, "clusters");
+        return -1;
+    }
+
+    /* Capacity first: cfs_block_write refuses anything past the declared
+     * size, so the formatter must declare it before it writes.  Everything
+     * that can be refused without a device has been checked above, so a
+     * rejected request leaves the container's capacity alone. */
+    /* Grow to fit, but never pass a size below the current capacity: resize
+     * is grow-only (a smaller request is refused), and the caller may have
+     * declared a device slightly larger than this partition — the GPT tail
+     * reserves 34 sectors for the backup table. */
+    if (cfs_block_size(c) < base_off + size &&
+        cfs_block_resize(c, base_off + size) != 0) {
+        int e = errno;
+        CFS_MKFS_MSG("exfat", "cannot grow the device to %llu bytes: %s\n",
+                     (unsigned long long)(base_off + size), strerror(e));
+        errno = e;
+        return -1;
+    }
 
     uint8_t shift = 0;
     for (uint32_t t = spc; t > 1; t >>= 1) shift++;
@@ -169,16 +234,21 @@ int cfs_mkfs_exfat_at_spc(CFS *c, uint64_t base_off, uint64_t size,
      * computed over the backup's sectors is the same value. */
     const size_t br_sz = EXFAT_BOOT_SECT * EXFAT_SECTOR;
     uint8_t *br = calloc(1, br_sz);
-    if (!br) return -1;
+    if (!br) {
+        errno = ENOMEM;
+        CFS_MKFS_MSG("exfat", "out of memory for %zu bytes of boot regions\n",
+                     br_sz);
+        return -1;
+    }
     uint8_t *bs = br;                                    /* sector 0 */
     bs[0] = 0xEB; bs[1] = 0x76; bs[2] = 0x90;            /* jmp short +0x76 */
     memcpy(bs + 3, "EXFAT   ", 8);
     le64(bs + 64, base_off / EXFAT_SECTOR);              /* PartitionOffset */
     le64(bs + 72, total_sects);                          /* VolumeLength */
     le32(bs + 80, EXFAT_FAT_OFF);                        /* FatOffset */
-    le32(bs + 84, fat_len);                              /* FatLength */
+    le32(bs + 84, (uint32_t)fat_len);                    /* FatLength */
     le32(bs + 88, (uint32_t)clu_off);                    /* ClusterHeapOffset */
-    le32(bs + 92, clu_count);                            /* ClusterCount */
+    le32(bs + 92, (uint32_t)clu_count);                  /* ClusterCount */
     le32(bs + 96, root_start);                           /* FirstClusterOfRootDirectory */
     le32(bs + 100, serial);                              /* VolumeSerialNumber */
     le16(bs + 104, 0x0100);                              /* FileSystemRevision 1.00 */
@@ -208,9 +278,16 @@ int cfs_mkfs_exfat_at_spc(CFS *c, uint64_t base_off, uint64_t size,
      * reads holes back as zeros, which is exactly "free cluster". */
     uint64_t fat_used = ((uint64_t)root_start + 1) * EXFAT_FAT_ENTRY;
     uint32_t fat_sects_used = (uint32_t)((fat_used + EXFAT_SECTOR - 1) / EXFAT_SECTOR);
-    if (fat_sects_used > fat_len) fat_sects_used = fat_len;
+    if ((uint64_t)fat_sects_used > fat_len)
+        fat_sects_used = (uint32_t)fat_len;
     uint8_t *fat = calloc(1, (size_t)fat_sects_used * EXFAT_SECTOR);
-    if (!fat) { free(br); return -1; }
+    if (!fat) {
+        errno = ENOMEM;
+        CFS_MKFS_MSG("exfat", "out of memory for %u bytes of FAT\n",
+                     fat_sects_used * EXFAT_SECTOR);
+        free(br);
+        return -1;
+    }
     le32(fat + 0, EXFAT_FAT0);
     le32(fat + EXFAT_FAT_ENTRY, EXFAT_EOF);
     uint32_t next = exfat_fat_chain(fat, bitmap_start, bitmap_clus);
@@ -224,7 +301,14 @@ int cfs_mkfs_exfat_at_spc(CFS *c, uint64_t base_off, uint64_t size,
      * zero, i.e. free. */
     uint32_t bm_sects = (uint32_t)((used_clus / 8 + 1 + EXFAT_SECTOR - 1) / EXFAT_SECTOR);
     uint8_t *bm = calloc(1, (size_t)bm_sects * EXFAT_SECTOR);
-    if (!bm) { free(br); free(fat); return -1; }
+    if (!bm) {
+        errno = ENOMEM;
+        CFS_MKFS_MSG("exfat", "out of memory for %u bytes of allocation bitmap\n",
+                     bm_sects * EXFAT_SECTOR);
+        free(br);
+        free(fat);
+        return -1;
+    }
     memset(bm, 0xFF, used_clus / 8);
     if (used_clus % 8) bm[used_clus / 8] = (uint8_t)((1u << (used_clus % 8)) - 1);
 
@@ -260,14 +344,20 @@ int cfs_mkfs_exfat_at_spc(CFS *c, uint64_t base_off, uint64_t size,
         cfs_block_write(c, root, sizeof(root),
                         (off_t)(heap + (uint64_t)(root_start - EXFAT_FIRST_CLU) * csz)) != 0)
         rc = -1;
+    int e = errno;
     free(br);
     free(fat);
     free(bm);
-    if (rc != 0) return -1;
+    if (rc != 0) {
+        CFS_MKFS_MSG("exfat", "write of the boot regions FAT bitmap or root "
+                     "directory failed: %s\n", strerror(e));
+        errno = e;
+        return -1;
+    }
 
     fprintf(stderr, "cfs: exfat: %llu clusters, %u/sector, fat=%u sectors, "
                     "heap=%llu, root=%u\n",
-            (unsigned long long)clu_count, spc, fat_len,
+            (unsigned long long)clu_count, spc, (unsigned)fat_len,
             (unsigned long long)clu_off, root_start);
     return 0;
 }

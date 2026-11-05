@@ -2,11 +2,13 @@
  * Writes BPB + FSInfo + FATs at a partition base offset via cfs_block_write. */
 
 #include "cfs.h"
+#include "cfs_mkfs_diag.h"
 #include <string.h>
 #include <stdlib.h>
 #include <stdio.h>
 #include <time.h>
 #include <unistd.h>
+#include <errno.h>
 
 #define FAT_SECTOR     512
 #define FAT_RSVD       32            /* reserved sectors before FAT1 */
@@ -76,16 +78,38 @@ static uint32_t fat_vol_id(uint32_t t, uint64_t base_off, uint64_t size) {
 
 int cfs_mkfs_fat32_at_time(CFS *c, uint64_t base_off, uint64_t size,
                            uint32_t t) {
-    if (!c || size < FAT_MIN_SIZE) return -1;
-    if (base_off % FAT_SECTOR) return -1;
-    /* Capacity first: cfs_block_write refuses anything past the declared
-     * size, so the formatter must declare it before it writes. */
-    /* Grow to fit, but never pass a size below the current capacity: resize
-     * is grow-only (a smaller request is refused), and the caller may have
-     * declared a device slightly larger than this partition — the GPT tail
-     * reserves 34 sectors for the backup table. */
-    if (cfs_block_size(c) < base_off + size &&
-        cfs_block_resize(c, base_off + size) != 0) return -1;
+    if (!c) { errno = EINVAL; CFS_MKFS_MSG("fat32", "no container\n"); return -1; }
+    if (base_off % FAT_SECTOR) {
+        errno = EINVAL;
+        CFS_MKFS_MSG("fat32", "partition start must be %u-byte aligned: "
+                     "have offset %llu\n", FAT_SECTOR,
+                     (unsigned long long)base_off);
+        return -1;
+    }
+    if (size < FAT_MIN_SIZE) {
+        errno = ENOSPC;
+        cfs_mkfs_need_have("fat32", "volume too small for FAT32",
+                           FAT_MIN_SIZE, "bytes", size, "bytes");
+        CFS_MKFS_MSG("fat32", "           (FAT32 needs at least 65525 "
+                     "clusters; the minimum volume is 33 MiB)\n");
+        return -1;
+    }
+    if (base_off > UINT64_MAX - size) {
+        errno = EFBIG;
+        cfs_mkfs_need_have("fat32", "partition start plus size overflows",
+                           UINT64_MAX - base_off, "bytes", size, "bytes");
+        return -1;
+    }
+    uint64_t total_sects = size / FAT_SECTOR;
+    /* total_sect32 in the BPB is 32 bits; past that the sector count wraps
+     * and the written volume would describe a different size. */
+    if (total_sects > 0xFFFFFFFFULL) {
+        errno = EFBIG;
+        cfs_mkfs_need_have("fat32", "volume is past the 32-bit sector count",
+                           0xFFFFFFFFULL, "sectors", total_sects, "sectors");
+        CFS_MKFS_MSG("fat32", "           (maximum is 2199023255040 bytes)\n");
+        return -1;
+    }
 
     /* Sector-to-cluster sizing (mkfs.fat style table) */
     uint32_t spc;   /* sectors per cluster */
@@ -98,22 +122,62 @@ int cfs_mkfs_fat32_at_time(CFS *c, uint64_t base_off, uint64_t size,
     /* FAT32 is only legal with at least 65525 clusters; below that it is
      * FAT16 territory.  Shrink the cluster until the floor is met (a 64MB
      * volume needs 512-byte clusters) and refuse if even 512B cannot. */
-    uint64_t total_sects = size / FAT_SECTOR;
     uint32_t fat_sz;
     uint64_t data_start, clusters;
     for (;;) {
         fat_sz = (uint32_t)(((total_sects / spc + 2) * 4 + FAT_SECTOR - 1) / FAT_SECTOR);
-        if (total_sects <= FAT_RSVD + 2ULL * fat_sz) return -1;
+        if (total_sects <= FAT_RSVD + 2ULL * fat_sz) {
+            /* Reserved boot sectors plus two FATs already cover the volume.
+             * Shrinking the cluster only enlarges the FATs, so no retry. */
+            errno = ENOSPC;
+            cfs_mkfs_need_have("fat32",
+                               "reserved sectors and FATs do not fit",
+                               FAT_RSVD + 2ULL * fat_sz + 1, "sectors",
+                               total_sects, "sectors");
+            return -1;
+        }
         data_start = FAT_RSVD + 2ULL * fat_sz;
         clusters = (total_sects - data_start) / spc;
         if (clusters >= 65525 || spc == 1) break;
         spc >>= 1;
     }
-    if (clusters < 65525 || clusters > 0x0FFFFFF5) return -1;
+    if (clusters < 65525) {
+        errno = ENOSPC;
+        cfs_mkfs_need_have("fat32", "too few clusters for FAT32",
+                           65525ULL, "clusters", clusters, "clusters");
+        return -1;
+    }
+    if (clusters > 0x0FFFFFF5) {
+        errno = EFBIG;
+        cfs_mkfs_need_have("fat32", "cluster count exceeds the FAT entry window",
+                           0x0FFFFFF5ULL, "clusters", clusters, "clusters");
+        return -1;
+    }
+
+    /* Capacity first: cfs_block_write refuses anything past the declared
+     * size, so the formatter must declare it before it writes.  Every
+     * refusal above is device-independent, so a rejected request leaves the
+     * container's capacity alone. */
+    /* Grow to fit, but never pass a size below the current capacity: resize
+     * is grow-only (a smaller request is refused), and the caller may have
+     * declared a device slightly larger than this partition — the GPT tail
+     * reserves 34 sectors for the backup table. */
+    if (cfs_block_size(c) < base_off + size &&
+        cfs_block_resize(c, base_off + size) != 0) {
+        int e = errno;
+        CFS_MKFS_MSG("fat32", "cannot grow the device to %llu bytes: %s\n",
+                     (unsigned long long)(base_off + size), strerror(e));
+        errno = e;
+        return -1;
+    }
 
     /* Build BPB */
     uint8_t *bs = calloc(1, FAT_SECTOR);
-    if (!bs) return -1;
+    if (!bs) {
+        errno = ENOMEM;
+        CFS_MKFS_MSG("fat32", "out of memory for the boot sector\n");
+        return -1;
+    }
     FatBpb *b = (FatBpb *)bs;
     b->jmp[0] = 0xEB; b->jmp[1] = 0x58; b->jmp[2] = 0x90;
     memcpy(b->oem, "MSDOS5.0", 8);
@@ -157,7 +221,12 @@ int cfs_mkfs_fat32_at_time(CFS *c, uint64_t base_off, uint64_t size,
     /* FATs: entry 0 media, entry 1 EOF, root cluster EOF */
     size_t fat_bytes = (size_t)fat_sz * FAT_SECTOR;
     uint8_t *fat = calloc(1, fat_bytes);
-    if (!fat) { free(bs); return -1; }
+    if (!fat) {
+        errno = ENOMEM;
+        CFS_MKFS_MSG("fat32", "out of memory for %zu bytes of FAT\n", fat_bytes);
+        free(bs);
+        return -1;
+    }
     le32(fat, FAT_MEDIA);
     le32(fat + 4, FAT_EOF);
     le32(fat + 8, FAT_EOF);   /* cluster 2 = root dir */
@@ -179,9 +248,15 @@ int cfs_mkfs_fat32_at_time(CFS *c, uint64_t base_off, uint64_t size,
         cfs_block_write(c, fat, fat_bytes, (off_t)(base_off + (FAT_RSVD + fat_sz) * FAT_SECTOR)) != 0 ||
         cfs_block_write(c, root, FAT_SECTOR, (off_t)(base_off + data_start * FAT_SECTOR)) != 0)
         rc = -1;
+    int e = errno;
     free(bs);
     free(fat);
-    if (rc != 0) return -1;
+    if (rc != 0) {
+        CFS_MKFS_MSG("fat32", "write of the boot region FAT or root "
+                     "directory failed: %s\n", strerror(e));
+        errno = e;
+        return -1;
+    }
 
     fprintf(stderr, "cfs: fat32: %llu clusters, %u/sector, fat=%u sectors, free=%llu\n",
             (unsigned long long)clusters, spc, fat_sz, (unsigned long long)free_c);

@@ -210,3 +210,35 @@ void cfs_ext4_install_encode_inode(Ext4Inode *in, uint16_t mode, uint32_t uid,
                                    const uint32_t *rblk, const uint32_t *rlen,
                                    int nr, const uint32_t *leaves, int nleaf,
                                    uint16_t links, uint32_t mtime);
+
+/* ─── Formatter layout plan ───────────────────────────────────────
+ * The formatter's group arithmetic (how many blocks, groups, inodes and
+ * metadata blocks a requested size produces) is the part that has to stay
+ * self-consistent across the superblock and every group descriptor.  It is
+ * computed without touching a device so the formatter and its tests share
+ * one calculation, including the sizes (1TiB, the 32-bit block-count
+ * ceiling) that are too slow to write in a unit test.
+ *
+ * cfs_ext4_plan() returns 0 and fills every field, or -1 with errno:
+ *   ENOSPC  the size cannot hold the metadata (the last_group_* fields say
+ *           which group failed and by how much; request_blocks == 0 means
+ *           the size is smaller than one block),
+ *   EFBIG   more than 2^32-1 blocks, which this 32-bit layout cannot encode,
+ *   EINVAL  a null output pointer. */
+typedef struct {
+    uint32_t block_size;        /* always 4096 */
+    uint64_t request_blocks;    /* size / block_size, before range checks */
+    uint32_t blocks;            /* s_blocks_count_lo */
+    uint32_t groups;            /* block groups */
+    uint32_t inodes_per_group;  /* s_inodes_per_group */
+    uint32_t inodes_count;      /* s_inodes_count == ipg * groups */
+    uint32_t itable_blocks;     /* inode-table blocks per group */
+    uint32_t gdt_blocks;        /* group-descriptor blocks */
+    uint32_t group0_used;       /* blocks 0..group0_used-1 carry group 0 metadata */
+    uint32_t last_group;        /* index of the group the ENOSPC check names */
+    uint32_t last_group_blocks; /* blocks in that group */
+    uint32_t last_group_used;   /* metadata blocks it needs */
+    uint64_t free_blocks;       /* s_free_blocks_count_lo */
+} CfsExt4Plan;
+
+int cfs_ext4_plan(uint64_t size, CfsExt4Plan *out);

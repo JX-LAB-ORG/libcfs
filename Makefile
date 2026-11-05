@@ -205,6 +205,12 @@ test: $(OBJS) $(CPENC) test/iso_mk.o test/ext2_read.o test/cfs_part_fix_test tes
 	@echo "=== cfs_crash_test ==="
 	cc $(CFLAGS) test/cfs_crash_test.c cfs.o cfs_flash.o cfs_dedup.o cfs_verify.o ../libcpool/cpenc.o ../libcpool/bwt.o -lm -o test/cfs_crash_test
 	./test/cfs_crash_test
+	@echo "=== cfs_mkfs_test ==="
+	cc $(CFLAGS) test/cfs_mkfs_test.c cfs.o cfs_flash.o cfs_dedup.o cfs_mkfs_ext4.o cfs_mkfs_fat32.o cfs_mkfs_exfat.o cfs_mkfs_swap.c ../libcpool/cpenc.o ../libcpool/bwt.o -lm -o test/cfs_mkfs_test
+	./test/cfs_mkfs_test
+	@echo "=== cfs_preload_test ==="
+	cc $(CFLAGS) test/preload_probe.c -o test/preload_probe
+	$(MAKE) cfs_preload.so && sh ./test/cfs_preload_test.sh
 ifeq ($(HAS_OPENSSL),yes)
 	@echo "=== cfs_seal_test ==="
 	cc $(CFLAGS) test/cfs_seal_test.c cfs_seal.c -lcrypto -o test/cfs_seal_test
@@ -291,6 +297,7 @@ clean:
 	rm -f test/cfs_regress_test test/cfs_fixA_test test/cfs_crash_test test/cfs_part_fix_test test/cfs_test test/cfs_rw_test test/cfs_dir_test test/cfs_new_test test/cfs_compact_test test/cfs_block_test test/cfs_block_trace_test test/cfs_part_test test/cfs_stress_test test/vblk_probe
 	rm -f test/cfs_iso_rr_test test/cfs_install_test test/cfs_el_torito_test test/cfs_fat_test test/cfs_uefi_install_test
 	rm -f test/cfs_exfat_test test/cfs_ext4_read_test
+	rm -f test/cfs_mkfs_test test/preload_probe
 	rm -f test/cfs_flash_test
 	rm -f test/cfs_dedup_test test/cfs_dedup_write_test test/cfs_dedup_writepath_test test/cfs_dedup_codec_test
 	rm -f test/cfs_seal_test
