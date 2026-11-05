@@ -1119,10 +1119,17 @@ int main(int argc, char *argv[]) {
                 }
                 per = (persist_sz + LIVE_ALIGN - 1) & ~(LIVE_ALIGN - 1);
             }
+            /* Compare before subtracting: a --persistent size larger than the
+             * space left would underflow the unsigned difference and read as
+             * "plenty of room", deferring the failure to cfs_part_add with a
+             * misleading message. */
             if (esp_start + esp_len >= usable_end ||
+                per > usable_end - esp_start - esp_len ||
                 usable_end - esp_start - esp_len - per < (4ULL << 20)) {
-                fprintf(stderr, "install: no room for a %llu MB ESP plus a system partition on a %llu MB disk\n",
-                        (unsigned long long)(esp_len >> 20), (unsigned long long)(disk_sz >> 20));
+                fprintf(stderr, "install: no room for a %llu MB ESP plus a system partition%s on a %llu MB disk\n",
+                        (unsigned long long)(esp_len >> 20),
+                        persist_req ? " and the requested persistent partition" : "",
+                        (unsigned long long)(disk_sz >> 20));
                 free(iso); return 1;
             }
             sys_start = esp_start + esp_len;
