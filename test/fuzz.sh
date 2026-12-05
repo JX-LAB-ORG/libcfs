@@ -40,7 +40,7 @@ for s in test/fuzz_seeds/*.seed; do
 done
 
 clang -fsanitize=fuzzer,undefined -fno-sanitize-recover=all -O1 -g -I. -I.. \
-      test/fuzz_cfs.c cfs.c cfs_dedup.c cfs_part.c cfs_verify.c \
+      test/fuzz_cfs.c cfs.c cfs_flash.c cfs_dedup.c cfs_part.c cfs_verify.c \
       ../libcpool/cpenc.c ../libcpool/bwt.c -lm -o test/fuzz_cfs || exit 1
 
 echo "fuzzing for ${SECS}s, corpus $CORPUS"
