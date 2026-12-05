@@ -15,8 +15,8 @@
  *      extent outside the image, an extent-tree leaf outside the image and
  *      directory rec_len values that cannot be walked.  All must fail with
  *      EIO/EINVAL promptly (an alarm bounds the section).
- *   5. The real Alpine ISO when it is available (argv[1], $ALPINE_ISO,
- *      /data/home/alpine.iso or /tmp/alpine.iso): install, verify the whole
+ *   5. The real Alpine ISO when it is available (argv[1], $ALPINE_ISO or
+ *      /tmp/alpine.iso): install, verify the whole
  *      tree through the new reader, then extract with cfs-tool cat + dd and
  *      judge the extracted filesystem with e2fsck -fn and debugfs rdump.
  *
@@ -1187,7 +1187,7 @@ static void test_corruption(void) {
 
 /* ── 5. the real Alpine ISO ───────────────────────────────────── */
 static const char *find_alpine_iso(int argc, char **argv) {
-    static const char *cand[] = {"/data/home/alpine.iso", "/tmp/alpine.iso"};
+    static const char *cand[] = {"/tmp/alpine.iso"};
     if (argc > 1) return argv[1];
     const char *e = getenv("ALPINE_ISO");
     if (e && *e) return e;
@@ -1361,8 +1361,8 @@ static void test_alpine(int argc, char **argv) {
     printf("=== Alpine ISO (real image) ===\n");
     const char *path = find_alpine_iso(argc, argv);
     if (!path) {
-        printf("SKIP: no Alpine ISO (argv[1], $ALPINE_ISO, "
-               "/data/home/alpine.iso or /tmp/alpine.iso)\n");
+        printf("SKIP: no Alpine ISO (argv[1], $ALPINE_ISO or "
+               "/tmp/alpine.iso)\n");
         return;
     }
     size_t isz = 0;

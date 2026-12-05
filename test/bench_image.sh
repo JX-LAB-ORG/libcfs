@@ -10,11 +10,11 @@
 #   usage: bench_image.sh [work_dir] [image_mb] [populate_mb]
 set -u
 cd "$(dirname "$0")/.." || exit 1
-W=${1:-/root/bench/img}
+W=${1:-${BENCH_DIR:-$HOME/bench}/img}
 IMG_MB=${2:-400}
 POP_MB=${3:-250}
 CT=./cfs-tool
-CPENC=/root/libcpool/test/bench_cpenc
+CPENC=${CPENC:-../libcpool/test/bench_cpenc}
 mkdir -p "$W" || exit 1
 
 now_us() { local t=${EPOCHREALTIME}; echo $(( ${t%.*}*1000000 + 10#${t#*.} )); }

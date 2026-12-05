@@ -16,7 +16,7 @@
 #   usage: bench_archive_dedup.sh [base_file] [copies] [gz_level]
 set -u
 cd "$(dirname "$0")/.." || exit 1
-BASE=${1:-/root/bench/corpus/code.tar}
+BASE=${1:-${BENCH_DIR:-$HOME/bench}/corpus/code.tar}
 COPIES=${2:-4}
 LVL=${3:-9}
 CT=./cfs-tool

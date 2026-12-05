@@ -8,10 +8,11 @@
 #
 #   usage: bench_dedup.sh [base_file] [copies] [corpus_dir]
 set -u
-BASE=${1:-/root/bench/corpus/code.tar}
+B=${BENCH_DIR:-$HOME/bench}
+BASE=${1:-$B/corpus/code.tar}
 COPIES=${2:-4}
-C=${3:-/root/bench/corpus}
-CT=${CT:-/root/libcfs/cfs-tool}
+C=${3:-$B/corpus}
+CT=${CT:-./cfs-tool}
 W=${TMPDIR:-/tmp}/benchdedup.$$
 mkdir -p "$W/tree" || exit 1
 

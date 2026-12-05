@@ -9,9 +9,10 @@
 set -u
 cd "$(dirname "$0")/.." || exit 1
 CONTAINER_MB=${1:-256}
-OUT=${2:-/root/bench/report.txt}
-C=/root/bench/corpus
-mkdir -p "$C" /root/bench
+B=${BENCH_DIR:-$HOME/bench}
+OUT=${2:-$B/report.txt}
+C=$B/corpus
+mkdir -p "$C" "$B"
 
 {
 echo "==================== machine ===================="
@@ -54,13 +55,13 @@ echo
 
 echo "==================== container I/O (${CONTAINER_MB}MB, code.tar data) ===================="
 echo "--- reference: plain file on the same filesystem ---"
-dd if=/dev/zero of=/root/bench/plain.bin bs=1M count=$CONTAINER_MB conv=fsync 2>&1 | tail -1
-dd if=/root/bench/plain.bin of=/dev/null bs=1M 2>&1 | tail -1
-rm -f /root/bench/plain.bin
+dd if=/dev/zero of=$B/plain.bin bs=1M count=$CONTAINER_MB conv=fsync 2>&1 | tail -1
+dd if=$B/plain.bin of=/dev/null bs=1M 2>&1 | tail -1
+rm -f $B/plain.bin
 echo "--- cfs ---"
-./test/bench_cfs /root/bench/bench.cfs "$CONTAINER_MB" "$C/code.tar"
-ls -la /root/bench/bench.cfs | awk '{print "container file on disk:", $5, "bytes"}'
-rm -f /root/bench/bench.cfs
+./test/bench_cfs $B/bench.cfs "$CONTAINER_MB" "$C/code.tar"
+ls -la $B/bench.cfs | awk '{print "container file on disk:", $5, "bytes"}'
+rm -f $B/bench.cfs
 echo
 
 echo "==================== merge layer ===================="

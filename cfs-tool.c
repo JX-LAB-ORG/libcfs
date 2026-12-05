@@ -879,7 +879,7 @@ int main(int argc, char *argv[]) {
         if (raw && cfs_set_raw(c) != 0) { fprintf(stderr, "mkfs: set raw failed\n"); cfs_close(c); unlink(out); return 1; }
         if (disk_kind) {
             /* The image declares what kind of drive it is; the hook and
-             * virt-kernel's device models report it to the guest. */
+             * device models report it to the guest. */
             int k = !strcmp(disk_kind, "ssd") ? CFS_DISK_SSD :
                     !strcmp(disk_kind, "hdd") ? CFS_DISK_HDD :
                     !strcmp(disk_kind, "usb") ? CFS_DISK_USB :

@@ -3,8 +3,8 @@
  * Every suite uses this instead of a hard-coded "/tmp": the CI sandboxes have
  * a 2 GiB tmpfs at /tmp and the suites run back to back, so a few 64 MiB
  * disks are enough to make cfs_create() fail with ENOSPC and turn a clean
- * tree into a page of bogus failures.  Set TMPDIR to a big directory (the
- * sandbox's /data/home/tmp) and the whole suite follows. */
+ * tree into a page of bogus failures.  Set TMPDIR to a big directory and the
+ * whole suite follows. */
 #ifndef CFS_TEST_SCRATCH_H
 #define CFS_TEST_SCRATCH_H
 

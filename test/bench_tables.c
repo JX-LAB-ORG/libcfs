@@ -27,7 +27,14 @@ static uint64_t s = 0xC0FFEE123456789ull;
 static uint32_t rnd(void) { s ^= s << 13; s ^= s >> 7; s ^= s << 17; return (uint32_t)(s >> 32); }
 
 int main(int argc, char **argv) {
-    const char *dir = argc > 1 ? argv[1] : "/root/bench/corpus";
+    char defdir[512];
+    if (argc <= 1) {
+        const char *base = getenv("BENCH_DIR"), *home = getenv("HOME");
+        if (base && *base) snprintf(defdir, sizeof(defdir), "%s/corpus", base);
+        else snprintf(defdir, sizeof(defdir), "%s/bench/corpus",
+                      home && *home ? home : ".");
+    }
+    const char *dir = argc > 1 ? argv[1] : defdir;
     size_t target = (size_t)(argc > 2 ? atoi(argv[2]) : 32) * MB;
     static const int strides[] = { 16, 20, 24, 28, 32, 48, 64 };
     char path[512];

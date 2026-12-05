@@ -128,7 +128,7 @@ test/cfs_iso_rr_test: test/cfs_iso_rr_test.c cfs.o cfs_flash.o cfs_part.o cfs_de
 
 # El Torito boot catalog: synthetic BIOS/EFI/Mac catalogs, hostile
 # validation entries and section counts, plus the real Alpine ISO when it
-# is present ($ALPINE_ISO, argv[1], or /data/home/alpine.iso).
+# is present ($ALPINE_ISO or argv[1]).
 test/cfs_el_torito_test: test/cfs_el_torito_test.c cfs_iso9660.c cfs_iso9660.h
 	cc $(CFLAGS) test/cfs_el_torito_test.c cfs_iso9660.c -o test/cfs_el_torito_test
 
@@ -243,8 +243,8 @@ test/bench_gen: test/bench_gen.c
 # Build the corpora and run the whole survey (see test/bench_all.sh).
 corpus: test/bench_gen test/bench_tables
 	sh ./test/bench_corpus.sh
-	./test/bench_gen /root/bench/corpus 32
-	./test/bench_tables /root/bench/corpus 32
+	./test/bench_gen $(HOME)/bench/corpus 32
+	./test/bench_tables $(HOME)/bench/corpus 32
 
 bench-run: bench corpus
 	bash ./test/bench_all.sh
@@ -258,7 +258,7 @@ check-bench:
 
 # Drop the corpora and scratch the benchmark run leaves behind.
 clean-bench:
-	rm -rf /root/bench/corpus /root/bench/plain.bin /root/bench/bench.cfs
+	rm -rf $(HOME)/bench/corpus $(HOME)/bench/plain.bin $(HOME)/bench/bench.cfs
 	rm -rf /tmp/benchtools.* /tmp/benchdedup.*
 
 test/bench_cfs: test/bench_cfs.c cfs.o cfs_flash.o cfs_dedup.o $(CPENC)

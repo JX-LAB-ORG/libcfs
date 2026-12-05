@@ -163,7 +163,7 @@ int     cfs_block_resize(CFS *cfs, uint64_t size);
 /* ─── Disk identity ────────────────────────────────────────────
  * Declared when the container is created, carried by the container itself:
  * the image says what kind of drive it is, the way a USB stick carries its
- * own identity.  The hook and virt-kernel's device models report it.  This
+ * own identity.  The hook and external device models report it.  This
  * is device metadata, not disk content — no formatter can put it in a
  * filesystem, which is why it lives in the superblock. */
 #define CFS_DISK_SSD 0   /* fixed, non-rotating */

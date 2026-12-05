@@ -3,9 +3,9 @@
 # generated classes (json/records/logs) are shaped like the real thing rather
 # than being random bytes, because ratio on random bytes says nothing.
 #
-#   CORPUS_DIR=/root/bench/corpus ./test/bench_corpus.sh
+#   CORPUS_DIR=$HOME/bench/corpus ./test/bench_corpus.sh
 set -u
-C=${CORPUS_DIR:-/root/bench/corpus}
+C=${CORPUS_DIR:-$HOME/bench/corpus}
 mkdir -p "$C" || exit 1
 MB=$((1024 * 1024))
 

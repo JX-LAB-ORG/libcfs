@@ -10,7 +10,7 @@
  *   t5  section header with a bogus count, a zero-count section, and an
  *       unknown header byte — parsing must stop/continue without hanging
  *   t6  randomized catalogs behind a valid validation entry: never crash
- *   t7  the real Alpine ISO (argv[1], $ALPINE_ISO or /data/home/alpine.iso)
+ *   t7  the real Alpine ISO (argv[1], $ALPINE_ISO or /tmp/alpine.iso)
  *       when present; prints what the catalog says and checks the known
  *       values for alpine-standard-3.20.3 x86_64.
  */
@@ -632,7 +632,7 @@ int main(int argc, char **argv) {
 
     const char *path = argc > 1 ? argv[1]
                      : getenv("ALPINE_ISO") ? getenv("ALPINE_ISO")
-                     : "/data/home/alpine.iso";
+                     : "/tmp/alpine.iso";
     test_real_iso(path);
 
     printf("%d checks, %d failure(s)\n", checks, failures);

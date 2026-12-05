@@ -8,13 +8,13 @@
 #
 #   usage: bench_tools.sh [corpus_dir] [slice_mb]
 set -u
-C=${1:-/root/bench/corpus}
+C=${1:-${BENCH_DIR:-$HOME/bench}/corpus}
 SLICE_MB=${2:-16}
 REPS=${REPS:-2}
 W=${TMPDIR:-/tmp}/benchtools.$$
 mkdir -p "$W" || exit 1
 
-CPENC=${CPENC:-/root/libcpool/test/bench_cpenc}
+CPENC=${CPENC:-../libcpool/test/bench_cpenc}
 have() { command -v "$1" >/dev/null 2>&1; }
 
 now_us() { local t=${EPOCHREALTIME}; echo $(( ${t%.*}*1000000 + 10#${t#*.} )); }

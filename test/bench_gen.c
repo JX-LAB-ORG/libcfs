@@ -20,7 +20,14 @@ static const char *RES[] = {"items", "users", "orders", "sessions"};
 static const int   ST[]  = {200, 200, 200, 404, 500};
 
 int main(int argc, char **argv) {
-    const char *dir = argc > 1 ? argv[1] : "/root/bench/corpus";
+    char defdir[512];
+    if (argc <= 1) {
+        const char *base = getenv("BENCH_DIR"), *home = getenv("HOME");
+        if (base && *base) snprintf(defdir, sizeof(defdir), "%s/corpus", base);
+        else snprintf(defdir, sizeof(defdir), "%s/bench/corpus",
+                      home && *home ? home : ".");
+    }
+    const char *dir = argc > 1 ? argv[1] : defdir;
     size_t target = (size_t)(argc > 2 ? atoi(argv[2]) : 32) * MB;
     char path[512];
 

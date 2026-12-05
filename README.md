@@ -80,10 +80,9 @@ This section matters more than the one above:
   opendir/readdir/stat synthesis (not implemented yet). Static binaries,
   setuid programs and raw-syscall users bypass any preload by construction.
   Running the software as a guest on a virtual platform sidesteps the
-  problem entirely — that is the separate virt-kernel project, whose device
-  model is part of the platform and which relies on cfs images for its disks
-  (it is how a standard OS install completes).  It is a different product,
-  not a fallback for this hook.
+  problem entirely: the platform's device model is part of the machine and
+  can use cfs images for its disks (it is how a standard OS install
+  completes).  That is a different product, not a fallback for this hook.
 - **No NTFS or XFS formatter.** Pre-format with an external tool and write it
   into `@block` byte for byte (verified to work transparently).
 - **Not for text archives.** On text, xz -9 (6.77x whole-file, 5.99x with
