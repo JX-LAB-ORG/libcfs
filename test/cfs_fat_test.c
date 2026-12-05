@@ -168,7 +168,9 @@ static int import_image(CFS *c, uint64_t base, const char *path) {
 static int write_host(const char *path, const void *buf, size_t n) {
     FILE *fp = fopen(path, "wb");
     if (!fp) return -1;
-    size_t w = fwrite(buf, 1, n, fp);
+    /* fwrite(NULL, 1, 0, fp) is undefined even though no byte is read;
+     * empty host files are part of the reverse-direction tests. */
+    size_t w = n ? fwrite(buf, 1, n, fp) : 0;
     fclose(fp);
     return w == n ? 0 : -1;
 }
