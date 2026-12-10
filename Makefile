@@ -8,9 +8,9 @@ ARCHFLAGS ?= -march=armv8-a+simd
 else
 ARCHFLAGS ?= -march=x86-64-v2
 endif
-CFLAGS = -std=gnu11 -fPIC -Wall -O3 $(ARCHFLAGS) -I. -I..
+CFLAGS = -std=gnu11 -fPIC -Wall -O3 -pthread $(ARCHFLAGS) -I. -I..
 
-OBJS = cfs.o cfs_flash.o cfs_part.o cfs_dedup.o cfs_verify.o cfs_mkfs_ext4.o cfs_mkfs_fat32.o cfs_fat.o cfs_mkfs_exfat.o cfs_exfat_fs.o cfs_ext4_install.o cfs_iso9660.o cfs_ext4_fs.o
+OBJS = cfs.o cfs_ood.o cfs_flash.o cfs_part.o cfs_dedup.o cfs_verify.o cfs_mkfs_ext4.o cfs_mkfs_fat32.o cfs_fat.o cfs_mkfs_exfat.o cfs_exfat_fs.o cfs_ext4_install.o cfs_iso9660.o cfs_ext4_fs.o
 CPENC = ../libcpool/cpenc.o ../libcpool/bwt.o
 
 # cfs_preload.so is what `cfs-tool mount` and the documented file-hook path
@@ -24,6 +24,10 @@ cfs.o: cfs.c cfs_internal.h cfs.h cfs_format.h cfs_flash.h ../libcpool/cpenc.h
 # Flash media: a raw extent in the container plus its two-copy descriptor.
 # cfs.c calls into it (compact's XIP refusal, inode validation), so every
 # binary that links cfs.o links this too.
+
+cfs_ood.o: cfs_ood.c cfs_ood.h cfs_internal.h cfs.h cfs_format.h
+	cc $(CFLAGS) -c cfs_ood.c -o cfs_ood.o
+
 cfs_flash.o: cfs_flash.c cfs_flash.h cfs_internal.h cfs_format.h cfs.h
 	cc $(CFLAGS) -c cfs_flash.c -o cfs_flash.o
 
@@ -83,8 +87,8 @@ test/iso_mk.o: test/iso_mk.c test/iso_mk.h
 # ext4 reader acceptance: synthetic ISO install, host mke2fs images
 # (extent tree, uninit extents, holes, htree), 1K/ext2/ext3 layouts,
 # corruption and the real Alpine ISO when present.
-test/cfs_ext4_read_test: test/cfs_ext4_read_test.c cfs_ext4_fs.o cfs.o cfs_flash.o cfs_part.o cfs_dedup.o cfs_mkfs_ext4.o cfs_ext4_install.o cfs_iso9660.o test/iso_mk.o ../libcpool/cpenc.o ../libcpool/bwt.o
-	cc $(CFLAGS) test/cfs_ext4_read_test.c cfs_ext4_fs.o cfs.o cfs_flash.o cfs_part.o cfs_dedup.o cfs_mkfs_ext4.o cfs_ext4_install.o cfs_iso9660.o test/iso_mk.o ../libcpool/cpenc.o ../libcpool/bwt.o -lm -o $@
+test/cfs_ext4_read_test: test/cfs_ext4_read_test.c cfs_ext4_fs.o cfs.o cfs_ood.o cfs_flash.o cfs_part.o cfs_dedup.o cfs_mkfs_ext4.o cfs_ext4_install.o cfs_iso9660.o test/iso_mk.o ../libcpool/cpenc.o ../libcpool/bwt.o
+	cc $(CFLAGS) test/cfs_ext4_read_test.c cfs_ext4_fs.o cfs.o cfs_ood.o cfs_flash.o cfs_part.o cfs_dedup.o cfs_mkfs_ext4.o cfs_ext4_install.o cfs_iso9660.o test/iso_mk.o ../libcpool/cpenc.o ../libcpool/bwt.o -lm -o $@
 
 test/ext2_read.o: test/ext2_read.c test/ext2_read.h
 	cc $(CFLAGS) -c test/ext2_read.c -o test/ext2_read.o
@@ -92,14 +96,14 @@ test/ext2_read.o: test/ext2_read.c test/ext2_read.h
 cfs_path.o: cfs_path.c cfs_path.h
 	cc $(CFLAGS) -c cfs_path.c -o cfs_path.o
 
-cfs_preload.so: cfs_preload.c cfs_path.o cfs.o cfs_flash.o cfs_dedup.o ../libcpool/cpenc.o ../libcpool/bwt.o cfs.h cfs_format.h cfs_dedup.h
-	cc $(CFLAGS) -fPIC cfs_preload.c cfs_path.o cfs.o cfs_flash.o cfs_dedup.o ../libcpool/cpenc.o ../libcpool/bwt.o -shared -ldl -lm -o cfs_preload.so
+cfs_preload.so: cfs_preload.c cfs_path.o cfs.o cfs_ood.o cfs_flash.o cfs_dedup.o ../libcpool/cpenc.o ../libcpool/bwt.o cfs.h cfs_format.h cfs_dedup.h
+	cc $(CFLAGS) -fPIC cfs_preload.c cfs_path.o cfs.o cfs_ood.o cfs_flash.o cfs_dedup.o ../libcpool/cpenc.o ../libcpool/bwt.o -shared -ldl -lm -o cfs_preload.so
 
-cfs-tool: cfs-tool.c cfs.o cfs_flash.o cfs_part.o cfs_dedup.o cfs_verify.o cfs_mkfs_fat32.o cfs_fat.o cfs_mkfs_exfat.o cfs_mkfs_ext4.c cfs_mkfs_swap.c cfs_ext4_install.o cfs_iso9660.o ../libcpool/cpenc.o ../libcpool/bwt.o
-	cc $(CFLAGS) cfs-tool.c cfs.o cfs_flash.o cfs_part.o cfs_dedup.o cfs_verify.o cfs_mkfs_fat32.o cfs_fat.o cfs_mkfs_exfat.o cfs_mkfs_ext4.c cfs_mkfs_swap.c cfs_ext4_install.o cfs_iso9660.o ../libcpool/cpenc.o ../libcpool/bwt.o -lm -o cfs-tool
+cfs-tool: cfs-tool.c cfs.o cfs_ood.o cfs_flash.o cfs_part.o cfs_dedup.o cfs_verify.o cfs_mkfs_fat32.o cfs_fat.o cfs_mkfs_exfat.o cfs_mkfs_ext4.c cfs_mkfs_swap.c cfs_ext4_install.o cfs_iso9660.o ../libcpool/cpenc.o ../libcpool/bwt.o
+	cc $(CFLAGS) cfs-tool.c cfs.o cfs_ood.o cfs_flash.o cfs_part.o cfs_dedup.o cfs_verify.o cfs_mkfs_fat32.o cfs_fat.o cfs_mkfs_exfat.o cfs_mkfs_ext4.c cfs_mkfs_swap.c cfs_ext4_install.o cfs_iso9660.o ../libcpool/cpenc.o ../libcpool/bwt.o -lm -o cfs-tool
 
-cfs_block_hook.so: cfs_block_hook.c cfs.o cfs_flash.o cfs_part.o cfs_dedup.o ../libcpool/cpenc.o ../libcpool/bwt.o cfs.h cfs_format.h cfs_part.h cfs_dedup.h
-	cc $(CFLAGS) -fPIC cfs_block_hook.c cfs.o cfs_flash.o cfs_part.o cfs_dedup.o ../libcpool/cpenc.o ../libcpool/bwt.o -shared -ldl -lm -o cfs_block_hook.so
+cfs_block_hook.so: cfs_block_hook.c cfs.o cfs_ood.o cfs_flash.o cfs_part.o cfs_dedup.o ../libcpool/cpenc.o ../libcpool/bwt.o cfs.h cfs_format.h cfs_part.h cfs_dedup.h
+	cc $(CFLAGS) -fPIC cfs_block_hook.c cfs.o cfs_ood.o cfs_flash.o cfs_part.o cfs_dedup.o ../libcpool/cpenc.o ../libcpool/bwt.o -shared -ldl -lm -o cfs_block_hook.so
 
 # The seal test needs OpenSSL headers *and* a linkable libcrypto.  The Debian
 # test boxes have both; the phone (PRoot/Alpine, no libssl-dev) has neither,
@@ -111,20 +115,20 @@ HAS_OPENSSL := $(shell printf '#include <openssl/evp.h>\nint main(void){return 0
 HAS_FUSE := $(shell pkg-config --exists fuse3 2>/dev/null && echo yes)
 ifeq ($(HAS_FUSE),yes)
 all: cfs-fuse
-cfs-fuse: cfs-fuse.c cfs.o cfs_flash.o cfs_part.o cfs_dedup.o ../libcpool/cpenc.o ../libcpool/bwt.o
-	cc $(CFLAGS) $(shell pkg-config --cflags fuse3) cfs-fuse.c cfs.o cfs_flash.o cfs_part.o cfs_dedup.o ../libcpool/cpenc.o ../libcpool/bwt.o $(shell pkg-config --libs fuse3) -lm -o cfs-fuse
+cfs-fuse: cfs-fuse.c cfs.o cfs_ood.o cfs_flash.o cfs_part.o cfs_dedup.o ../libcpool/cpenc.o ../libcpool/bwt.o
+	cc $(CFLAGS) $(shell pkg-config --cflags fuse3) cfs-fuse.c cfs.o cfs_ood.o cfs_flash.o cfs_part.o cfs_dedup.o ../libcpool/cpenc.o ../libcpool/bwt.o $(shell pkg-config --libs fuse3) -lm -o cfs-fuse
 endif
 
 # Partition-layer regressions.  The block-hook case re-executes the test under
 # LD_PRELOAD and the mkfs/install cases drive cfs-tool, so both are built first.
-test/cfs_part_fix_test: test/cfs_part_fix_test.c cfs.o cfs_flash.o cfs_part.o cfs_dedup.o test/iso_mk.o ../libcpool/cpenc.o ../libcpool/bwt.o cfs-tool cfs_block_hook.so
-	cc $(CFLAGS) test/cfs_part_fix_test.c cfs.o cfs_flash.o cfs_part.o cfs_dedup.o test/iso_mk.o ../libcpool/cpenc.o ../libcpool/bwt.o -lm -o test/cfs_part_fix_test
+test/cfs_part_fix_test: test/cfs_part_fix_test.c cfs.o cfs_ood.o cfs_flash.o cfs_part.o cfs_dedup.o test/iso_mk.o ../libcpool/cpenc.o ../libcpool/bwt.o cfs-tool cfs_block_hook.so
+	cc $(CFLAGS) test/cfs_part_fix_test.c cfs.o cfs_ood.o cfs_flash.o cfs_part.o cfs_dedup.o test/iso_mk.o ../libcpool/cpenc.o ../libcpool/bwt.o -lm -o test/cfs_part_fix_test
 
 # ISO9660/Rock Ridge guard rails: recursion bounds, CE budget, identifier
 # validation, duplicate names, empty/oversized symlinks, SP gating and the
 # multi-extent edges.
-test/cfs_iso_rr_test: test/cfs_iso_rr_test.c cfs.o cfs_flash.o cfs_part.o cfs_dedup.o cfs_mkfs_ext4.o cfs_ext4_install.o cfs_iso9660.o test/iso_mk.o test/ext2_read.o ../libcpool/cpenc.o ../libcpool/bwt.o
-	cc $(CFLAGS) test/cfs_iso_rr_test.c cfs.o cfs_flash.o cfs_part.o cfs_dedup.o cfs_mkfs_ext4.o cfs_ext4_install.o cfs_iso9660.o test/iso_mk.o test/ext2_read.o ../libcpool/cpenc.o ../libcpool/bwt.o -lm -o test/cfs_iso_rr_test
+test/cfs_iso_rr_test: test/cfs_iso_rr_test.c cfs.o cfs_ood.o cfs_flash.o cfs_part.o cfs_dedup.o cfs_mkfs_ext4.o cfs_ext4_install.o cfs_iso9660.o test/iso_mk.o test/ext2_read.o ../libcpool/cpenc.o ../libcpool/bwt.o
+	cc $(CFLAGS) test/cfs_iso_rr_test.c cfs.o cfs_ood.o cfs_flash.o cfs_part.o cfs_dedup.o cfs_mkfs_ext4.o cfs_ext4_install.o cfs_iso9660.o test/iso_mk.o test/ext2_read.o ../libcpool/cpenc.o ../libcpool/bwt.o -lm -o test/cfs_iso_rr_test
 
 # El Torito boot catalog: synthetic BIOS/EFI/Mac catalogs, hostile
 # validation entries and section counts, plus the real Alpine ISO when it
@@ -135,43 +139,43 @@ test/cfs_el_torito_test: test/cfs_el_torito_test.c cfs_iso9660.c cfs_iso9660.h
 # UEFI install forms (--uefi/--esp/--esp-raw/--root/--iso-part): drives the
 # built cfs-tool and re-reads the result with independent GPT/MBR, FAT and
 # ext4 parsers.
-test/cfs_uefi_install_test: test/cfs_uefi_install_test.c cfs.o cfs_flash.o cfs_part.o cfs_dedup.o cfs_mkfs_ext4.o cfs_ext4_install.o cfs_iso9660.o cfs_fat.o cfs_ext4_fs.o test/iso_mk.o test/ext2_read.o ../libcpool/cpenc.o ../libcpool/bwt.o cfs-tool
-	cc $(CFLAGS) test/cfs_uefi_install_test.c cfs.o cfs_flash.o cfs_part.o cfs_dedup.o cfs_mkfs_ext4.o cfs_ext4_install.o cfs_iso9660.o cfs_fat.o cfs_ext4_fs.o test/iso_mk.o test/ext2_read.o ../libcpool/cpenc.o ../libcpool/bwt.o -lm -o test/cfs_uefi_install_test
+test/cfs_uefi_install_test: test/cfs_uefi_install_test.c cfs.o cfs_ood.o cfs_flash.o cfs_part.o cfs_dedup.o cfs_mkfs_ext4.o cfs_ext4_install.o cfs_iso9660.o cfs_fat.o cfs_ext4_fs.o test/iso_mk.o test/ext2_read.o ../libcpool/cpenc.o ../libcpool/bwt.o cfs-tool
+	cc $(CFLAGS) test/cfs_uefi_install_test.c cfs.o cfs_ood.o cfs_flash.o cfs_part.o cfs_dedup.o cfs_mkfs_ext4.o cfs_ext4_install.o cfs_iso9660.o cfs_fat.o cfs_ext4_fs.o test/iso_mk.o test/ext2_read.o ../libcpool/cpenc.o ../libcpool/bwt.o -lm -o test/cfs_uefi_install_test
 
 test: $(OBJS) $(CPENC) test/iso_mk.o test/ext2_read.o test/cfs_part_fix_test test/cfs_iso_rr_test test/cfs_el_torito_test test/cfs_ext4_read_test test/cfs_uefi_install_test
-	cc $(CFLAGS) test/cfs_test.c cfs.o cfs_flash.o cfs_dedup.o ../libcpool/cpenc.o ../libcpool/bwt.o -lm -o test/cfs_test
+	cc $(CFLAGS) test/cfs_test.c cfs.o cfs_ood.o cfs_flash.o cfs_dedup.o ../libcpool/cpenc.o ../libcpool/bwt.o -lm -o test/cfs_test
 	./test/cfs_test
 	@echo "=== cfs_rw_test ==="
-	cc $(CFLAGS) test/cfs_rw_test.c cfs.o cfs_flash.o cfs_dedup.o ../libcpool/cpenc.o ../libcpool/bwt.o -lm -o test/cfs_rw_test
+	cc $(CFLAGS) test/cfs_rw_test.c cfs.o cfs_ood.o cfs_flash.o cfs_dedup.o ../libcpool/cpenc.o ../libcpool/bwt.o -lm -o test/cfs_rw_test
 	./test/cfs_rw_test
 	@echo "=== cfs_dir_test ==="
-	cc $(CFLAGS) test/cfs_dir_test.c cfs.o cfs_flash.o cfs_dedup.o ../libcpool/cpenc.o ../libcpool/bwt.o -lm -o test/cfs_dir_test
+	cc $(CFLAGS) test/cfs_dir_test.c cfs.o cfs_ood.o cfs_flash.o cfs_dedup.o ../libcpool/cpenc.o ../libcpool/bwt.o -lm -o test/cfs_dir_test
 	./test/cfs_dir_test
 	@echo "=== cfs_new_test ==="
-	cc $(CFLAGS) test/cfs_new_test.c cfs.o cfs_flash.o cfs_dedup.o ../libcpool/cpenc.o ../libcpool/bwt.o -lm -o test/cfs_new_test
+	cc $(CFLAGS) test/cfs_new_test.c cfs.o cfs_ood.o cfs_flash.o cfs_dedup.o ../libcpool/cpenc.o ../libcpool/bwt.o -lm -o test/cfs_new_test
 	./test/cfs_new_test
 	@echo "=== cfs_compact_test ==="
-	cc $(CFLAGS) test/cfs_compact_test.c cfs.o cfs_flash.o cfs_dedup.o ../libcpool/cpenc.o ../libcpool/bwt.o -lm -o test/cfs_compact_test
+	cc $(CFLAGS) test/cfs_compact_test.c cfs.o cfs_ood.o cfs_flash.o cfs_dedup.o ../libcpool/cpenc.o ../libcpool/bwt.o -lm -o test/cfs_compact_test
 	./test/cfs_compact_test
 	@echo "=== cfs_block_test ==="
-	cc $(CFLAGS) test/cfs_block_test.c cfs.o cfs_flash.o cfs_dedup.o ../libcpool/cpenc.o ../libcpool/bwt.o -lm -o test/cfs_block_test
+	cc $(CFLAGS) test/cfs_block_test.c cfs.o cfs_ood.o cfs_flash.o cfs_dedup.o ../libcpool/cpenc.o ../libcpool/bwt.o -lm -o test/cfs_block_test
 	./test/cfs_block_test
 	@echo "=== cfs_block_trace_test ==="
-	cc $(CFLAGS) test/cfs_block_trace_test.c cfs.o cfs_flash.o cfs_dedup.o ../libcpool/cpenc.o ../libcpool/bwt.o -lm -o test/cfs_block_trace_test
+	cc $(CFLAGS) test/cfs_block_trace_test.c cfs.o cfs_ood.o cfs_flash.o cfs_dedup.o ../libcpool/cpenc.o ../libcpool/bwt.o -lm -o test/cfs_block_trace_test
 	./test/cfs_block_trace_test
 	@echo "=== cfs_part_test ==="
-	cc $(CFLAGS) test/cfs_part_test.c cfs.o cfs_flash.o cfs_part.o cfs_dedup.o cfs_mkfs_ext4.c cfs_mkfs_fat32.o ../libcpool/cpenc.o ../libcpool/bwt.o -lm -o test/cfs_part_test
+	cc $(CFLAGS) test/cfs_part_test.c cfs.o cfs_ood.o cfs_flash.o cfs_part.o cfs_dedup.o cfs_mkfs_ext4.c cfs_mkfs_fat32.o ../libcpool/cpenc.o ../libcpool/bwt.o -lm -o test/cfs_part_test
 	./test/cfs_part_test
 	@echo "=== cfs_part_fix_test ==="
 	./test/cfs_part_fix_test
 	@echo "=== cfs_fat_test ==="
-	cc $(CFLAGS) test/cfs_fat_test.c cfs.o cfs_flash.o cfs_dedup.o cfs_mkfs_fat32.o cfs_fat.o ../libcpool/cpenc.o ../libcpool/bwt.o -lm -o test/cfs_fat_test
+	cc $(CFLAGS) test/cfs_fat_test.c cfs.o cfs_ood.o cfs_flash.o cfs_dedup.o cfs_mkfs_fat32.o cfs_fat.o ../libcpool/cpenc.o ../libcpool/bwt.o -lm -o test/cfs_fat_test
 	./test/cfs_fat_test
 	@echo "=== cfs_exfat_test ==="
-	cc $(CFLAGS) test/cfs_exfat_test.c cfs.o cfs_flash.o cfs_dedup.o cfs_mkfs_exfat.o cfs_exfat_fs.o ../libcpool/cpenc.o ../libcpool/bwt.o -lm -o test/cfs_exfat_test
+	cc $(CFLAGS) test/cfs_exfat_test.c cfs.o cfs_ood.o cfs_flash.o cfs_dedup.o cfs_mkfs_exfat.o cfs_exfat_fs.o ../libcpool/cpenc.o ../libcpool/bwt.o -lm -o test/cfs_exfat_test
 	./test/cfs_exfat_test
 	@echo "=== cfs_install_test ==="
-	cc $(CFLAGS) test/cfs_install_test.c cfs.o cfs_flash.o cfs_part.o cfs_dedup.o cfs_mkfs_ext4.o cfs_ext4_install.o cfs_ext4_fs.o cfs_iso9660.o test/iso_mk.o test/ext2_read.o ../libcpool/cpenc.o ../libcpool/bwt.o -lm -o test/cfs_install_test
+	cc $(CFLAGS) test/cfs_install_test.c cfs.o cfs_ood.o cfs_flash.o cfs_part.o cfs_dedup.o cfs_mkfs_ext4.o cfs_ext4_install.o cfs_ext4_fs.o cfs_iso9660.o test/iso_mk.o test/ext2_read.o ../libcpool/cpenc.o ../libcpool/bwt.o -lm -o test/cfs_install_test
 	./test/cfs_install_test
 	@echo "=== cfs_ext4_read_test ==="
 	./test/cfs_ext4_read_test
@@ -182,13 +186,13 @@ test: $(OBJS) $(CPENC) test/iso_mk.o test/ext2_read.o test/cfs_part_fix_test tes
 	@echo "=== cfs_el_torito_test ==="
 	./test/cfs_el_torito_test
 	@echo "=== cfs_dedup_test ==="
-	cc $(CFLAGS) test/cfs_dedup_test.c cfs.o cfs_flash.o cfs_dedup.o ../libcpool/cpenc.o ../libcpool/bwt.o -lm -o test/cfs_dedup_test
+	cc $(CFLAGS) test/cfs_dedup_test.c cfs.o cfs_ood.o cfs_flash.o cfs_dedup.o ../libcpool/cpenc.o ../libcpool/bwt.o -lm -o test/cfs_dedup_test
 	./test/cfs_dedup_test
 	@echo "=== cfs_dedup_write_test ==="
-	cc $(CFLAGS) test/cfs_dedup_write_test.c cfs.o cfs_flash.o cfs_dedup.o ../libcpool/cpenc.o ../libcpool/bwt.o -lm -o test/cfs_dedup_write_test
+	cc $(CFLAGS) test/cfs_dedup_write_test.c cfs.o cfs_ood.o cfs_flash.o cfs_dedup.o ../libcpool/cpenc.o ../libcpool/bwt.o -lm -o test/cfs_dedup_write_test
 	./test/cfs_dedup_write_test
 	@echo "=== cfs_dedup_writepath_test ==="
-	cc $(CFLAGS) test/cfs_dedup_writepath_test.c cfs.o cfs_flash.o cfs_dedup.o cfs_verify.o ../libcpool/cpenc.o ../libcpool/bwt.o -lm -o test/cfs_dedup_writepath_test
+	cc $(CFLAGS) test/cfs_dedup_writepath_test.c cfs.o cfs_ood.o cfs_flash.o cfs_dedup.o cfs_verify.o ../libcpool/cpenc.o ../libcpool/bwt.o -lm -o test/cfs_dedup_writepath_test
 	./test/cfs_dedup_writepath_test
 	@echo "=== cfs_dedup_codec_test ==="
 	cc $(CFLAGS) test/cfs_dedup_codec_test.c cfs_dedup.c -o test/cfs_dedup_codec_test
@@ -197,16 +201,16 @@ test: $(OBJS) $(CPENC) test/iso_mk.o test/ext2_read.o test/cfs_part_fix_test tes
 	cc $(CFLAGS) test/cfs_path_test.c cfs_path.c -o test/cfs_path_test
 	./test/cfs_path_test
 	@echo "=== cfs_regress_test ==="
-	cc $(CFLAGS) test/cfs_regress_test.c cfs.o cfs_flash.o cfs_dedup.o ../libcpool/cpenc.o ../libcpool/bwt.o -lm -o test/cfs_regress_test
+	cc $(CFLAGS) test/cfs_regress_test.c cfs.o cfs_ood.o cfs_flash.o cfs_dedup.o ../libcpool/cpenc.o ../libcpool/bwt.o -lm -o test/cfs_regress_test
 	./test/cfs_regress_test
 	@echo "=== cfs_fixA_test ==="
-	cc $(CFLAGS) test/cfs_fixA_test.c cfs.o cfs_flash.o cfs_dedup.o cfs_verify.o ../libcpool/cpenc.o ../libcpool/bwt.o -lm -o test/cfs_fixA_test
+	cc $(CFLAGS) test/cfs_fixA_test.c cfs.o cfs_ood.o cfs_flash.o cfs_dedup.o cfs_verify.o ../libcpool/cpenc.o ../libcpool/bwt.o -lm -o test/cfs_fixA_test
 	./test/cfs_fixA_test
 	@echo "=== cfs_crash_test ==="
-	cc $(CFLAGS) test/cfs_crash_test.c cfs.o cfs_flash.o cfs_dedup.o cfs_verify.o ../libcpool/cpenc.o ../libcpool/bwt.o -lm -o test/cfs_crash_test
+	cc $(CFLAGS) test/cfs_crash_test.c cfs.o cfs_ood.o cfs_flash.o cfs_dedup.o cfs_verify.o ../libcpool/cpenc.o ../libcpool/bwt.o -lm -o test/cfs_crash_test
 	./test/cfs_crash_test
 	@echo "=== cfs_mkfs_test ==="
-	cc $(CFLAGS) test/cfs_mkfs_test.c cfs.o cfs_flash.o cfs_dedup.o cfs_mkfs_ext4.o cfs_mkfs_fat32.o cfs_mkfs_exfat.o cfs_mkfs_swap.c ../libcpool/cpenc.o ../libcpool/bwt.o -lm -o test/cfs_mkfs_test
+	cc $(CFLAGS) test/cfs_mkfs_test.c cfs.o cfs_ood.o cfs_flash.o cfs_dedup.o cfs_mkfs_ext4.o cfs_mkfs_fat32.o cfs_mkfs_exfat.o cfs_mkfs_swap.c ../libcpool/cpenc.o ../libcpool/bwt.o -lm -o test/cfs_mkfs_test
 	./test/cfs_mkfs_test
 	@echo "=== cfs_preload_test ==="
 	cc $(CFLAGS) test/preload_probe.c -o test/preload_probe
@@ -224,8 +228,8 @@ endif
 # but deliberately not run from `test:` — the maintainer runs this suite on the
 # test host.  cfs_verify.o is needed for the verify case (D19); the medium
 # itself lives in cfs_flash.o.
-test/cfs_flash_test: test/cfs_flash_test.c cfs.o cfs_flash.o cfs_dedup.o cfs_verify.o ../libcpool/cpenc.o ../libcpool/bwt.o
-	cc $(CFLAGS) test/cfs_flash_test.c cfs.o cfs_flash.o cfs_dedup.o cfs_verify.o ../libcpool/cpenc.o ../libcpool/bwt.o -lm -o test/cfs_flash_test
+test/cfs_flash_test: test/cfs_flash_test.c cfs.o cfs_ood.o cfs_flash.o cfs_dedup.o cfs_verify.o ../libcpool/cpenc.o ../libcpool/bwt.o
+	cc $(CFLAGS) test/cfs_flash_test.c cfs.o cfs_ood.o cfs_flash.o cfs_dedup.o cfs_verify.o ../libcpool/cpenc.o ../libcpool/bwt.o -lm -o test/cfs_flash_test
 
 test-flash: test/cfs_flash_test
 	@echo "built test/cfs_flash_test (not run)"
@@ -261,14 +265,14 @@ clean-bench:
 	rm -rf $(HOME)/bench/corpus $(HOME)/bench/plain.bin $(HOME)/bench/bench.cfs
 	rm -rf /tmp/benchtools.* /tmp/benchdedup.*
 
-test/bench_cfs: test/bench_cfs.c cfs.o cfs_flash.o cfs_dedup.o $(CPENC)
-	cc $(CFLAGS) test/bench_cfs.c cfs.o cfs_flash.o cfs_dedup.o ../libcpool/cpenc.o ../libcpool/bwt.o -lm -o test/bench_cfs
+test/bench_cfs: test/bench_cfs.c cfs.o cfs_ood.o cfs_flash.o cfs_dedup.o $(CPENC)
+	cc $(CFLAGS) test/bench_cfs.c cfs.o cfs_ood.o cfs_flash.o cfs_dedup.o ../libcpool/cpenc.o ../libcpool/bwt.o -lm -o test/bench_cfs
 
 # Deep stress tests (random writes, block-cap fallback, part loops).  The
 # "flaky under PRoot" note that used to live here was a bug in the test
 # itself (a 512-byte buffer written 1024 bytes wide), now fixed.
 stress: $(OBJS) $(CPENC)
-	cc $(CFLAGS) test/cfs_stress_test.c cfs.o cfs_flash.o cfs_part.o cfs_dedup.o ../libcpool/cpenc.o ../libcpool/bwt.o -lm -o test/cfs_stress_test
+	cc $(CFLAGS) test/cfs_stress_test.c cfs.o cfs_ood.o cfs_flash.o cfs_part.o cfs_dedup.o ../libcpool/cpenc.o ../libcpool/bwt.o -lm -o test/cfs_stress_test
 	./test/cfs_stress_test
 
 testall: test cfs-tool cfs_preload.so cfs_block_hook.so

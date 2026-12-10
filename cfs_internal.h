@@ -11,6 +11,7 @@
 #define CFS_PART_TABLE_BYTES GPT_TABLE_BYTES
 
 typedef struct { char *path; CfsInode raw; } InodeEntry;
+struct CfsOod;
 
 /* Shared count of open flash handles.  It lives outside the CFS struct so a
  * flash handle can be closed after cfs_close() without touching freed
@@ -123,6 +124,7 @@ struct CFS {
      * yet, so close() knows to. */
     int           batch;
     int           dirty;
+    struct CfsOod *ood;
 };
 
 #endif /* CFS_INTERNAL_H */

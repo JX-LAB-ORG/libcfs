@@ -1,5 +1,6 @@
 #define _GNU_SOURCE
 #include "cfs_internal.h"
+#include "cfs_ood.h"
 #include "../libcpool/cpenc.h"
 #include <stdlib.h>
 #include <string.h>
@@ -704,67 +705,163 @@ static int block_raw_probe(CFS *c, const CfsBlock *b, int *table) {
  * buffer.  Returns the buffer (caller frees) or NULL on I/O error or a
  * checksum mismatch (errno = EIO).  *span_off receives the payload offset
  * the buffer starts at. */
-static uint8_t *slice_read_checked(CFS *c, const CfsBlock *b, uint64_t off,
-                                   size_t len, uint32_t *span_off) {
+static int slice_read_into(CFS *c, const CfsBlock *b, uint64_t off,
+                           size_t len, uint8_t *dst) {
     uint32_t n = slice_n(b->orig_size);
     uint32_t first = (uint32_t)(off / SLICE_PIECE);
     uint32_t last = (uint32_t)((off + len - 1) / SLICE_PIECE);
-    if (last >= n) { errno = EIO; return NULL; }   /* table cannot cover it */
+    if (last >= n) { errno = EIO; return -1; }
     uint32_t pbeg = first * SLICE_PIECE;
     uint32_t pend = (last + 1) * SLICE_PIECE;
     if (pend > b->orig_size) pend = b->orig_size;
     size_t span = pend - pbeg;
-    uint8_t *buf = malloc(span);
-    if (!buf) return NULL;
+    uint32_t count = last - first + 1;
+
+    uint8_t sbuf[16384];
+    uint8_t *buf = (span <= sizeof(sbuf)) ? sbuf : malloc(span);
+    if (!buf) return -1;
     if (pread(c->fd, buf, span, (off_t)(b->offset + SLICE_HDR + pbeg)) != (ssize_t)span) {
-        free(buf); return NULL;
+        if (buf != sbuf) free(buf);
+        return -1;
     }
-    /* Verify every piece the span touches — that is the "small-range hash"
-     * rule: the cost follows the request, not the block. */
+    uint8_t stbuf[256];
+    size_t tbytes = (size_t)count * 4;
+    uint8_t *tbuf = (tbytes <= sizeof(stbuf)) ? stbuf : malloc(tbytes);
+    if (!tbuf) {
+        if (buf != sbuf) free(buf);
+        return -1;
+    }
     size_t tbase = (size_t)b->offset + SLICE_HDR + b->orig_size + SLICE_TAIL + 4;
+    if (pread(c->fd, tbuf, tbytes, (off_t)(tbase + (size_t)first * 4)) != (ssize_t)tbytes) {
+        if (tbuf != stbuf) free(tbuf);
+        if (buf != sbuf) free(buf);
+        return -1;
+    }
     for (uint32_t i = first; i <= last; i++) {
         uint32_t poff = i * SLICE_PIECE;
         uint32_t plen = b->orig_size - poff < SLICE_PIECE
                         ? b->orig_size - poff : SLICE_PIECE;
-        uint8_t tb[4];
-        if (pread(c->fd, tb, 4, (off_t)(tbase + (size_t)i * 4)) != 4) {
-            free(buf); return NULL;
-        }
+        const uint8_t *tb = tbuf + (size_t)(i - first) * 4;
         uint32_t w = (uint32_t)tb[0] | ((uint32_t)tb[1] << 8) |
                      ((uint32_t)tb[2] << 16) | ((uint32_t)tb[3] << 24);
         if (cpenc_crc32(buf + (poff - pbeg), plen) != w) {
-            free(buf); errno = EIO; return NULL;
+            if (tbuf != stbuf) free(tbuf);
+            if (buf != sbuf) free(buf);
+            errno = EIO;
+            return -1;
         }
     }
-    *span_off = pbeg;
-    return buf;
+    memcpy(dst, buf + (off - pbeg), len);
+    if (tbuf != stbuf) free(tbuf);
+    if (buf != sbuf) free(buf);
+    return 0;
 }
 
-/* After data bytes were written into [off, off+len) of a raw block, refresh
- * the table entries of every piece that range touched.  Only those pieces
- * are read back, so a 4 KiB write costs one 4 KiB read and a few 4-byte
- * writes regardless of the block size. */
-static int slice_update_table(CFS *c, const CfsBlock *b, uint64_t off, size_t len) {
+static int slice_update_table_mem(CFS *c, const CfsBlock *b, uint64_t off,
+                                  const uint8_t *nw, size_t len) {
     uint32_t n = slice_n(b->orig_size);
     uint32_t first = (uint32_t)(off / SLICE_PIECE);
     uint32_t last = (uint32_t)((off + len - 1) / SLICE_PIECE);
     if (last >= n) return -1;
-    size_t tbase = (size_t)b->offset + SLICE_HDR + b->orig_size + SLICE_TAIL + 4;
+    uint32_t count = last - first + 1;
+    size_t tbytes = (size_t)count * 4;
+    uint8_t stbuf[256];
+    uint8_t *tbuf = (tbytes <= sizeof(stbuf)) ? stbuf : malloc(tbytes);
+    if (!tbuf) return -1;
+    uint8_t pbuf[SLICE_PIECE];
+
     for (uint32_t i = first; i <= last; i++) {
         uint32_t poff = i * SLICE_PIECE;
         uint32_t plen = b->orig_size - poff < SLICE_PIECE
                         ? b->orig_size - poff : SLICE_PIECE;
-        uint8_t *piece = malloc(plen);
-        if (!piece) return -1;
-        if (pread(c->fd, piece, plen, (off_t)(b->offset + SLICE_HDR + poff))
-            != (ssize_t)plen) { free(piece); return -1; }
-        uint32_t v = cpenc_crc32(piece, plen);
-        free(piece);
-        uint8_t tb[4] = { (uint8_t)v, (uint8_t)(v >> 8),
-                          (uint8_t)(v >> 16), (uint8_t)(v >> 24) };
-        if (cfs_pw(c, tb, 4, (off_t)(tbase + (size_t)i * 4)) != 4) return -1;
+        uint32_t v;
+        if (nw && off <= poff && off + len >= (uint64_t)poff + plen) {
+            /* Entire piece came from nw in memory — zero disk read-back */
+            v = cpenc_crc32(nw + (poff - off), plen);
+        } else {
+            if (pread(c->fd, pbuf, plen, (off_t)(b->offset + SLICE_HDR + poff)) != (ssize_t)plen) {
+                if (tbuf != stbuf) free(tbuf);
+                return -1;
+            }
+            v = cpenc_crc32(pbuf, plen);
+        }
+        uint8_t *tb = tbuf + (size_t)(i - first) * 4;
+        tb[0] = (uint8_t)v; tb[1] = (uint8_t)(v >> 8);
+        tb[2] = (uint8_t)(v >> 16); tb[3] = (uint8_t)(v >> 24);
     }
-    return 0;
+    size_t tbase = (size_t)b->offset + SLICE_HDR + b->orig_size + SLICE_TAIL + 4;
+    int rc = (cfs_pw(c, tbuf, tbytes, (off_t)(tbase + (size_t)first * 4)) == (ssize_t)tbytes) ? 0 : -1;
+    if (tbuf != stbuf) free(tbuf);
+    return rc;
+}
+
+/* On-demand SEG partial read: reads ONLY the compressed segment(s) overlapping
+ * [ob, ob+nl) instead of preading the entire multi-MB compressed block.
+ * Returns 0 on success, 1 to fall back to full-block read, -1 on hard error. */
+static int seg_read_partial(CFS *c, const CfsBlock *bl, uint64_t ob, size_t nl, uint8_t *dst) {
+    if (ob == 0 && nl == (size_t)bl->orig_size) return 1;
+    if (bl->comp_size < CPENC_HEADER_SIZE + 4) return 1;
+    uint8_t head[CPENC_HEADER_SIZE + 4];
+    if (pread(c->fd, head, sizeof(head), (off_t)bl->offset) != (ssize_t)sizeof(head)) return 1;
+    CPEncHeader h;
+    memcpy(&h, head, CPENC_HEADER_SIZE);
+    if (h.magic != CPENC_MAGIC || h.version < 1 || h.version > CPENC_VERSION) return 1;
+    if (h.stride != CPENC_STRIDE_SEG || h.original_size != bl->orig_size) return 1;
+    uint32_t n_seg = (uint32_t)head[12] | ((uint32_t)head[13] << 8) |
+                     ((uint32_t)head[14] << 16) | ((uint32_t)head[15] << 24);
+    if (n_seg < 2 || n_seg > bl->orig_size / (4u << 10) + 2) return 1;
+    size_t tab_bytes = (size_t)n_seg * 4;
+    if (CPENC_HEADER_SIZE + 4 + tab_bytes > bl->comp_size) return 1;
+
+    uint8_t lstack[1024];
+    uint8_t *ltab = (tab_bytes <= sizeof(lstack)) ? lstack : malloc(tab_bytes);
+    if (!ltab) return 1;
+    if (pread(c->fd, ltab, tab_bytes, (off_t)(bl->offset + CPENC_HEADER_SIZE + 4)) != (ssize_t)tab_bytes) {
+        if (ltab != lstack) free(ltab);
+        return 1;
+    }
+
+    uint64_t seg_off = bl->offset + CPENC_HEADER_SIZE + 4 + tab_bytes;
+    uint64_t blk_end = bl->offset + bl->comp_size;
+    size_t uoff = 0;
+    uint8_t *tmp = NULL; size_t tmpcap = 0;
+    uint8_t *cbuf = NULL; size_t ccap = 0;
+    int rc = 0;
+
+    for (uint32_t k = 0; k < n_seg && uoff < ob + nl; k++) {
+        uint32_t clen = (uint32_t)ltab[k*4] | ((uint32_t)ltab[k*4+1] << 8) |
+                        ((uint32_t)ltab[k*4+2] << 16) | ((uint32_t)ltab[k*4+3] << 24);
+        if (clen < CPENC_HEADER_SIZE || seg_off + clen > blk_end) { rc = 1; break; }
+        CPEncHeader sh;
+        if (pread(c->fd, &sh, CPENC_HEADER_SIZE, (off_t)seg_off) != CPENC_HEADER_SIZE) { rc = 1; break; }
+        if (sh.magic != CPENC_MAGIC || sh.version < 1 || sh.version > CPENC_VERSION ||
+            sh.stride == CPENC_STRIDE_HEX || sh.original_size == 0) { rc = 1; break; }
+        size_t ulen = sh.original_size;
+        if (uoff + ulen > ob && uoff < ob + nl) {
+            if (clen > ccap) {
+                uint8_t *nc = realloc(cbuf, clen);
+                if (!nc) { rc = -1; break; }
+                cbuf = nc; ccap = clen;
+            }
+            if (ulen > tmpcap) {
+                uint8_t *nt = realloc(tmp, ulen);
+                if (!nt) { rc = -1; break; }
+                tmp = nt; tmpcap = ulen;
+            }
+            if (pread(c->fd, cbuf, clen, (off_t)seg_off) != (ssize_t)clen) { rc = -1; break; }
+            size_t dl = ulen;
+            if (cpenc_decompress(cbuf, clen, tmp, &dl) != 0 || dl != ulen) { rc = -1; break; }
+            size_t a = uoff > ob ? uoff : (size_t)ob;
+            size_t b = uoff + ulen < ob + nl ? uoff + ulen : (size_t)(ob + nl);
+            memcpy(dst + (a - ob), tmp + (a - uoff), b - a);
+        }
+        uoff += ulen;
+        seg_off += clen;
+    }
+    free(tmp); free(cbuf);
+    if (ltab != lstack) free(ltab);
+    if (rc == 0 && uoff < ob + nl) return 1;
+    return rc;
 }
 
 int cfs_add_file(CFS *c, const char *vpath, const void *buf, size_t size) {
@@ -1127,6 +1224,7 @@ int cfs_lock_now(CFS *c) {
 
 void cfs_close(CFS *c) {
     if (!c) return;
+    if (c->ood) cfs_ood_destroy(c);
     if ((c->flags & CFS_RDWR) && (c->pend_n || c->dt_dirty || c->dirty)) cfs_sync(c);
     if (c->locked) flock(c->fd, LOCK_UN);   /* close would drop it anyway */
     if (c->fd >= 0) close(c->fd);
@@ -1200,12 +1298,8 @@ ssize_t cfs_read(CFS *c,const char *path,void *buf,size_t size,off_t offset){
                 block_raw_probe(c, &e->raw.blocks[b], &table) == 0) {
                 const CfsBlock *bl = &e->raw.blocks[b];
                 if (table) {
-                    uint32_t span_off = 0;
-                    uint8_t *piece = slice_read_checked(c, bl, ob, nl, &span_off);
-                    if (!piece)
+                    if (slice_read_into(c, bl, ob, nl, (uint8_t*)buf + total) != 0)
                         return (ssize_t)total > 0 ? (ssize_t)total : -1;
-                    memcpy((uint8_t*)buf + total, piece + (ob - span_off), nl);
-                    free(piece);
                 } else if (pread(c->fd, (uint8_t*)buf + total, nl,
                                  (off_t)(bl->offset + SLICE_HDR + ob)) != (ssize_t)nl) {
                     return (ssize_t)total > 0 ? (ssize_t)total : -1;
@@ -1224,15 +1318,19 @@ ssize_t cfs_read(CFS *c,const char *path,void *buf,size_t size,off_t offset){
          * block's own CRC. */
         {
             const CfsBlock *bl = &e->raw.blocks[b];
-            uint8_t *comp = malloc(bl->comp_size);
-            if (!comp) return (ssize_t)total > 0 ? (ssize_t)total : -1;
-            if (pread(c->fd, comp, bl->comp_size, (off_t)bl->offset) != (ssize_t)bl->comp_size ||
-                cpenc_decompress_range(comp, bl->comp_size, (uint8_t*)buf + total, nl,
-                                       bl->orig_size, (size_t)ob, nl) != 0) {
+            int prc = seg_read_partial(c, bl, ob, nl, (uint8_t*)buf + total);
+            if (prc < 0) return (ssize_t)total > 0 ? (ssize_t)total : -1;
+            if (prc > 0) {
+                uint8_t *comp = malloc(bl->comp_size);
+                if (!comp) return (ssize_t)total > 0 ? (ssize_t)total : -1;
+                if (pread(c->fd, comp, bl->comp_size, (off_t)bl->offset) != (ssize_t)bl->comp_size ||
+                    cpenc_decompress_range(comp, bl->comp_size, (uint8_t*)buf + total, nl,
+                                           bl->orig_size, (size_t)ob, nl) != 0) {
+                    free(comp);
+                    return (ssize_t)total > 0 ? (ssize_t)total : -1;
+                }
                 free(comp);
-                return (ssize_t)total > 0 ? (ssize_t)total : -1;
             }
-            free(comp);
         }
         CFS_TR_ADD(g_tr_decode,nl);
         total+=nl;rem-=nl;
@@ -1897,6 +1995,7 @@ int cfs_utimens(CFS *c, const char *path, uint64_t atime, uint64_t mtime) {
    sequentially into a temporary file, then atomically rename.
    ═══════════════════════════════════════════════════════════════════ */
 int cfs_compact(CFS *c) {
+    if (c && c->ood && cfs_ood_flush(c) != 0) return -1;
     if (!c || !(c->flags & CFS_RDWR)) return -1;
 
     /* A medium created with F_XIP promises its extent never moves: a consumer
@@ -2232,6 +2331,7 @@ static ssize_t cfs_block_read_impl(CFS *c, void *buf, size_t size, off_t offset)
  * on.  The body is untouched apart from the byte counters, so results and
  * errno are exactly those of the untraced call. */
 ssize_t cfs_block_read(CFS *c, void *buf, size_t size, off_t offset) {
+    if (c && c->ood) return cfs_ood_read(c, buf, size, offset);
     if (__builtin_expect(g_tr_state == 1, 1))
         return cfs_block_read_impl(c, buf, size, offset);
     if (g_tr_state == 0) { int saved = errno; cfs_tr_init(); errno = saved; }
@@ -2354,7 +2454,7 @@ static int block_patch(CFS *c, InodeEntry *e, uint32_t b, const uint8_t *src,
             if (cfs_pw(c, cb, 4, (off_t)(blk->offset + SLICE_HDR + olen)) != 4)
                 return -1;
         }
-        if (has_table && slice_update_table(c, blk, doff, clen) != 0)
+        if (has_table && slice_update_table_mem(c, blk, doff, nw, clen) != 0)
             return -1;
         return 0;
     }
@@ -2526,6 +2626,10 @@ static ssize_t cfs_block_write_some_impl(CFS *c, const void *buf, size_t size, o
  * this same function, so one guest write produces one line (plus any
  * internal split an append makes, which is a real device write of its own). */
 ssize_t cfs_block_write_some(CFS *c, const void *buf, size_t size, off_t offset) {
+    if (c && c->ood) {
+        int rc = cfs_ood_write(c, buf, size, offset);
+        return rc == 0 ? (ssize_t)size : -1;
+    }
     if (__builtin_expect(g_tr_state == 1, 1))
         return cfs_block_write_some_impl(c, buf, size, offset);
     if (g_tr_state == 0) { int saved = errno; cfs_tr_init(); errno = saved; }
@@ -2822,7 +2926,10 @@ static int cfs_block_write_impl(CFS *c, const void *buf, size_t size, off_t offs
     }
 
     uint64_t want = prev_sz > minsz ? prev_sz : minsz;
+    int meta_changed = (np > 0 || nnew > 0 || e->raw.orig_size != want ||
+                        c->pend_n || c->dt_dirty || c->dirty);
     if (e->raw.orig_size != want) e->raw.orig_size = want;
+    if (!meta_changed) return 0;
     {
         int rc2 = cfs_sync(c);
         return rc2;
@@ -2867,6 +2974,7 @@ uint64_t cfs_block_size(CFS *c) {
 }
 
 int cfs_block_resize(CFS *c, uint64_t size) {
+    if (c && c->ood && cfs_ood_flush(c) != 0) return -1;
     if(!c || !(c->flags & CFS_RDWR)) return -1;
     if(block_ensure(c, 0)!=0) return -1;
     InodeEntry *e = lu(c, BLOCK_PATH);
@@ -3975,4 +4083,157 @@ static int dedup_table_flush(CFS *c) {
     c->dt_dirty = 0;
     e->raw.orig_size = c->dt.logical_size;
     return dedup_write_table(c, e, &c->dt);
+}
+
+/* ── Internal helpers for cfs_ood.c ─────────────────────────────────────── */
+
+ssize_t cfs_block_read_direct(CFS *c, void *buf, size_t size, off_t offset) {
+    return cfs_block_read_impl(c, buf, size, offset);
+}
+
+int cfs_block_write_direct(CFS *c, const void *buf, size_t size, off_t offset) {
+    return cfs_block_write_impl(c, buf, size, offset);
+}
+
+int cfs_block_pack_domain(CFS *c, const uint8_t *seg, size_t len,
+                          uint8_t **out, size_t *out_cl) {
+    return block_hole_pack(c, seg, len, out, out_cl, cfs_block_policy(BLOCK_PATH));
+}
+
+int cfs_block_read_comp_domain(CFS *c, uint64_t domain_id,
+                               uint8_t **out_buf, size_t *out_len,
+                               size_t *out_orig) {
+    if (!c || !out_buf || !out_len || !out_orig) return -1;
+    *out_buf = NULL; *out_len = 0; *out_orig = 0;
+    InodeEntry *e = lu(c, BLOCK_PATH);
+    if (!e || e->raw.mode == CFS_MODE_DEDUP) return -1;
+    if (domain_id >= e->raw.block_count) return -1;
+    for (uint32_t b = 0; b < (uint32_t)domain_id; b++) {
+        if (e->raw.blocks[b].orig_size != BLOCK_CHUNK) return -1;
+    }
+    CfsBlock *blk = &e->raw.blocks[domain_id];
+    if (blk->comp_size < CPENC_HEADER_SIZE + 8) return -1;
+    uint8_t *buf = malloc(blk->comp_size);
+    if (!buf) return -1;
+    if (pread(c->fd, buf, blk->comp_size, (off_t)blk->offset) != (ssize_t)blk->comp_size) {
+        free(buf);
+        return -1;
+    }
+    *out_buf = buf;
+    *out_len = blk->comp_size;
+    *out_orig = blk->orig_size;
+    return 0;
+}
+
+int cfs_block_commit_domain(CFS *c, uint64_t domain_id,
+                            const uint8_t *raw_fallback,
+                            uint8_t *comp_buf, size_t comp_len,
+                            size_t orig_len) {
+    if (!c || !comp_buf || orig_len == 0) { free(comp_buf); return -1; }
+    uint64_t dom_off = domain_id * (uint64_t)BLOCK_CHUNK;
+    uint64_t minsz = dom_off + (uint64_t)orig_len;
+    if (block_ensure(c, minsz) != 0) { free(comp_buf); return -1; }
+    InodeEntry *e = lu(c, BLOCK_PATH);
+    if (!e || e->raw.mode == CFS_MODE_DEDUP) {
+        free(comp_buf);
+        return raw_fallback ? cfs_block_write_impl(c, raw_fallback, orig_len, (off_t)dom_off) : -1;
+    }
+
+    /* Check whether existing block table is 8MB-aligned up to domain_id */
+    uint32_t nb = e->raw.block_count;
+    int aligned = 1;
+    uint64_t cur_end = 0;
+    for (uint32_t b = 0; b < nb; b++) {
+        if (b < domain_id && e->raw.blocks[b].orig_size != BLOCK_CHUNK) {
+            aligned = 0;
+            break;
+        }
+        cur_end += e->raw.blocks[b].orig_size;
+    }
+    if (!aligned) {
+        free(comp_buf);
+        return raw_fallback ? cfs_block_write_impl(c, raw_fallback, orig_len, (off_t)dom_off) : -1;
+    }
+
+    /* Case 1: replace existing aligned block at index domain_id */
+    if (domain_id < nb && e->raw.blocks[domain_id].orig_size == orig_len) {
+        if (cfs_phys_room(c, (off_t)c->append_off, comp_len)) {
+            free(comp_buf);
+            return CFS_ENOSPC;
+        }
+        uint64_t app = c->append_off;
+        if (cfs_pw(c, comp_buf, comp_len, (off_t)app) != (ssize_t)comp_len) {
+            free(comp_buf);
+            return -1;
+        }
+        free(comp_buf);
+        e->raw.blocks[domain_id].offset = app;
+        e->raw.blocks[domain_id].comp_size = (uint32_t)comp_len;
+        e->raw.blocks[domain_id].orig_size = (uint32_t)orig_len;
+        c->append_off = app + comp_len;
+        c->dirty = 1;
+        return 0;
+    }
+
+    /* Case 2: append at or past cur_end (zero-fill intermediate 8MB blocks if needed) */
+    if (domain_id >= nb && cur_end == (uint64_t)nb * (uint64_t)BLOCK_CHUNK) {
+        uint64_t pad_blocks = domain_id - nb;
+        if (nb + pad_blocks + 1 > CFS_BLOCK_SANITY) {
+            free(comp_buf);
+            return raw_fallback ? cfs_block_write_impl(c, raw_fallback, orig_len, (off_t)dom_off) : -1;
+        }
+        uint8_t *zcomp = NULL;
+        size_t zcl = 0;
+        if (pad_blocks > 0) {
+            uint8_t *zeros = calloc(1, BLOCK_CHUNK);
+            if (!zeros) { free(comp_buf); return -1; }
+            int zrc = block_hole_pack(c, zeros, BLOCK_CHUNK, &zcomp, &zcl,
+                                      cfs_block_policy(BLOCK_PATH));
+            free(zeros);
+            if (zrc != 0) { free(comp_buf); return -1; }
+        }
+        uint64_t tot_bytes = pad_blocks * (uint64_t)zcl + (uint64_t)comp_len;
+        if (cfs_phys_room(c, (off_t)c->append_off, (size_t)tot_bytes)) {
+            free(zcomp); free(comp_buf);
+            return CFS_ENOSPC;
+        }
+        if (inode_grow_blocks(e, (uint32_t)(domain_id + 1)) != 0) {
+            free(zcomp); free(comp_buf);
+            return -1;
+        }
+        uint64_t app = c->append_off;
+        for (uint64_t p = 0; p < pad_blocks; p++) {
+            if (cfs_pw(c, zcomp, zcl, (off_t)app) != (ssize_t)zcl) {
+                free(zcomp); free(comp_buf);
+                return -1;
+            }
+            CfsBlock *zb = &e->raw.blocks[nb + p];
+            memset(zb, 0, sizeof(*zb));
+            zb->offset = app;
+            zb->comp_size = (uint32_t)zcl;
+            zb->orig_size = BLOCK_CHUNK;
+            app += zcl;
+        }
+        free(zcomp);
+        if (cfs_pw(c, comp_buf, comp_len, (off_t)app) != (ssize_t)comp_len) {
+            free(comp_buf);
+            return -1;
+        }
+        free(comp_buf);
+        CfsBlock *blk = &e->raw.blocks[domain_id];
+        memset(blk, 0, sizeof(*blk));
+        blk->offset = app;
+        blk->comp_size = (uint32_t)comp_len;
+        blk->orig_size = (uint32_t)orig_len;
+        app += comp_len;
+        e->raw.block_count = (uint32_t)(domain_id + 1);
+        if (e->raw.orig_size < minsz) e->raw.orig_size = minsz;
+        c->append_off = app;
+        c->dirty = 1;
+        return 0;
+    }
+
+    /* Fallback for non-aligned tail block */
+    free(comp_buf);
+    return raw_fallback ? cfs_block_write_impl(c, raw_fallback, orig_len, (off_t)dom_off) : -1;
 }

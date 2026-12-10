@@ -349,6 +349,26 @@ int    cfs_verify(const char *path, unsigned flags, FILE *out);
 /* ─── Flash media ──────────────────────────────────────────────
  * A "@flash.<tag>" entry is a real flash medium, not a file; its API lives in
  * cfs_flash.h.  Included last so this header owns the CFS typedef. */
+/* ─── Out-of-Domain (乱域) async block write & compression ────
+ * Separates the frontline 4KB dirty hot domain from background multi-core
+ * out-of-order cpenc compression with atomic epoch metadata flips. */
+typedef struct {
+    uint64_t hot_writes;
+    uint64_t hot_coalesced;
+    uint64_t hot_read_hits;
+    uint64_t domains_dispatched;
+    uint64_t domains_committed;
+    uint64_t bytes_compressed_in;
+    uint64_t bytes_compressed_out;
+    uint64_t hot_bytes_current;
+    uint64_t commit_epochs;
+} CfsOodStats;
+
+int  cfs_ood_enable(CFS *cfs, int workers, size_t hot_budget_bytes);
+int  cfs_ood_flush(CFS *cfs);
+int  cfs_ood_disable(CFS *cfs);
+int  cfs_ood_stats(CFS *cfs, CfsOodStats *out);
+
 #include "cfs_flash.h"
 
 #ifdef __cplusplus
