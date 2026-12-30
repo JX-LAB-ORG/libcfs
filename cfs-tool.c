@@ -24,7 +24,7 @@ static FILE *usage_fp = NULL;
 #define CFS_TOOL_COPYRIGHT "Copyright (C) 2026 JX-LAB-ORG"
 #define CFS_TOOL_LICENSE   "GPL-3.0-only (with section 7(b) attribution; see NOTICE)"
 #define CFS_TOOL_WEBSITE   "https://jing-xiu.net"
-#define CFS_TOOL_DOCS      "https://github.com/JX-LAB-ORG/libcfs#readme"
+#define CFS_TOOL_DOCS      "https://jing-xiu.net/support/docs/libcfs"
 #define CFS_TOOL_SUPPORT   "https://jing-xiu.net/support"
 #define CFS_TOOL_SOURCE    "https://github.com/JX-LAB-ORG/libcfs"
 static void print_legal(FILE *f) {
