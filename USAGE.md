@@ -13,7 +13,7 @@ verification on open.
 ## 1. Build
 
 ```sh
-make -C libcpool          # cpenc.o, bwt.o — the block codec
+make -C libcpool          # cpenc.o — the block codec
 make -C libcfs            # cfs-tool, cfs_preload.so, cfs_block_hook.so,
                           # and cfs-fuse when libfuse3 is installed
 ```
@@ -24,7 +24,7 @@ the container's blocks are CPEnc streams and the codec objects are shared.
 Check what you have:
 
 ```sh
-./cfs-tool --version      # cfs-tool 0.1.0 (container format 3, block codec 8)
+./cfs-tool --version      # cfs-tool 0.1.0 (container format 3, block codec 10)
 ```
 
 Container format 3 adds a second superblock slot (crash consistency); format 2

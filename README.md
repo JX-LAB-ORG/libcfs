@@ -71,10 +71,10 @@ This section matters more than the one above:
 
 - **Not a general-purpose compressor.** cpenc beats xz on *smooth numeric
   data* (measured +11% to +104%; historically 317x vs 24x on structured
-  tables) and loses to xz/zstd by 20–60% on *text, JSON and ELF*. Its real
-  advantage is speed: 4–20x faster to compress than zstd-19 / xz / brotli.
-  Decompression runs at 82–371 MB/s — about 2.5x xz, 1.1–3.4x slower than
-  zstd.
+  tables) but still trails xz/zstd on *text, JSON and ELF* ratio. Its real
+  advantage is speed: on v11 Kraken-Lite text/code blocks it encodes at
+  ~400–830 MB/s and decodes at ~1.3–1.6 GB/s on the x86-64 test host
+  (single-threaded, 512 KiB blocks), far ahead of xz/zstd-19.
 - **`lsblk`-style enumeration is limited to dynamically-linked programs.**
   The `LD_PRELOAD` hook serves ioctls today; faking the `/sys` view needs
   opendir/readdir/stat synthesis (not implemented yet). Static binaries,
@@ -86,12 +86,10 @@ This section matters more than the one above:
 - **No NTFS or XFS formatter.** Pre-format with an external tool and write it
   into `@block` byte for byte (verified to work transparently).
 - **Not for text archives.** On text, xz -9 (6.77x whole-file, 5.99x with
-  independent 512KB blocks), zstd -19 (6.14x) and bzip2 all beat cpenc on
-  ratio, and xz/zstd decode faster. cfs's niche is repetition and random
-  access, not prose.
-- **Not a compressed-memory tier.** The encoder runs at 11–160 MB/s, well
-  below the hundreds of MB/s to GB/s a page-fault write path needs. Use
-  zram/zstd for that.
+  independent 512KB blocks) still edges out cpenc's default KL ratio on many
+  corpora. cfs's niche is repetition and random access, not prose.
+- **Not a compressed-memory tier.** cpenc is block-oriented with per-block
+  tables and metadata, not a page-fault swap codec. Use zram/zstd for that.
 - **No archive recompression.** Unpacking a `.tar.gz` and recompressing with
   cpenc saves nothing (single digits against gzip, a net loss against xz/zstd)
   and cannot reproduce the original bytes (standards specify the decoder, and
@@ -107,16 +105,13 @@ make -C ../libcpool
 make                       # cfs-tool / cfs-fuse / cfs_block_hook.so / cfs_preload.so
 ```
 
-aarch64 and x86-64 both build with `-Wall -O3` and no warnings. On x86 the
-default is `-march=x86-64-v2` (scalar decode); the AVX2 kernel needs
+aarch64 builds with `-march=armv8-a+simd`; x86-64 defaults to
+`-march=x86-64-v2` (scalar decode), and the AVX2 kernel needs
 `make ARCHFLAGS=-march=x86-64-v3`.
 
-The AVX2 kernel (`cpenc_avx2.h`) on real x86 hardware measures **3.44x** at
-the core level (1MB group, nz=16, 4 bits per symbol, 800 → 2754 MB/s —
-`make test/avx2_lut_check` prints that number), but **end to end it barely
-shows**: real data lands 100% on REF2/SEG blocks, where the time goes to
-reference copies rather than LUT expansion (94MB tar: 524 → 529 MB/s). It
-exists for LUT-shaped blocks, not as a general speedup.
+The AVX2 kernel (`cpenc_avx2.h`) only affects LUT-shaped stride/delta
+blocks; text, code and structured blocks in v11 go through Kraken-Lite (KL)
+and adaptive SEG (0xFD) instead.
 
 ## Quick start
 
@@ -322,9 +317,9 @@ requires an external tool.
   preload syscall hooks) are not in the targets — they are separate process
   boundaries, and only their path logic is covered, by unit tests. See the
   testing section above for how to run them.
-- cpenc has been compared head to head against xz/zstd/gzip/lz4 on a real disk
-  image (673MB ext4, 3.68x, 4.29 MB/s compress, 164 MB/s decompress); the
-  reproduction script is `test/bench_image.sh` in the cpenc repository.
+- cpenc's README lists current v11 single-thread measurements; head-to-head
+  tool scripts (`xz`/`zstd`/`gzip`/`lz4`) live in `test/bench_image.sh` and
+  `test/bench_tools.sh` in this repository.
 
 ## License
 
