@@ -24,7 +24,7 @@ the container's blocks are CPEnc streams and the codec objects are shared.
 Check what you have:
 
 ```sh
-./cfs-tool --version      # versions + license + website/source links
+./cfs-tool --version      # versions + copyright + license + docs/support links
 ```
 
 Container format 3 adds a second superblock slot (crash consistency); format 2

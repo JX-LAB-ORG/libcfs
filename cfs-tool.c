@@ -21,9 +21,23 @@ static const char *cpath(const char *p) {
 }
 
 static FILE *usage_fp = NULL;
-#define CFS_TOOL_LICENSE  "GPL-3.0-only"
-#define CFS_TOOL_WEBSITE  "https://jing-xiu.net"
-#define CFS_TOOL_SOURCE   "https://github.com/JX-LAB-ORG/libcfs"
+#define CFS_TOOL_COPYRIGHT "Copyright (C) 2026 JX-LAB-ORG"
+#define CFS_TOOL_LICENSE   "GPL-3.0-only (with section 7(b) attribution; see NOTICE)"
+#define CFS_TOOL_WEBSITE   "https://jing-xiu.net"
+#define CFS_TOOL_DOCS      "https://github.com/JX-LAB-ORG/libcfs#readme"
+#define CFS_TOOL_SUPPORT   "https://jing-xiu.net/support"
+#define CFS_TOOL_SOURCE    "https://github.com/JX-LAB-ORG/libcfs"
+static void print_legal(FILE *f) {
+    fprintf(f,
+        "%s\n"
+        "License: %s\n"
+        "Web:     %s\n"
+        "Docs:    %s\n"
+        "Support: %s\n"
+        "Source:  %s\n",
+        CFS_TOOL_COPYRIGHT, CFS_TOOL_LICENSE, CFS_TOOL_WEBSITE,
+        CFS_TOOL_DOCS, CFS_TOOL_SUPPORT, CFS_TOOL_SOURCE);
+}
 static void usage(const char *prog) {    FILE *f = usage_fp ? usage_fp : stderr; fprintf(f,
         "Usage: %s <command> [args...]\n"
         "       %s --help | --version\n"
@@ -107,11 +121,9 @@ static void usage(const char *prog) {    FILE *f = usage_fp ? usage_fp : stderr;
         "                                  medium)\n"
         "  flash bad <cfs> <tag> [--list] [--mark N|--clear N]\n"
         "                                  Count/list/mark bad erase blocks\n"
-        "\n"
-        "License: " CFS_TOOL_LICENSE " (see LICENSE and NOTICE)\n"
-        "Website: " CFS_TOOL_WEBSITE "\n"
-        "Source:  " CFS_TOOL_SOURCE "\n",
+        "\n",
         prog, prog);
+    print_legal(f);
 }
 
 /* ── partition helpers ─────────────────────────────────────────── */
@@ -565,12 +577,9 @@ int main(int argc, char *argv[]) {
         return 0;
     }
     if (!strcmp(cmd, "--version") || !strcmp(cmd, "-V")) {
-        printf("cfs-tool %s (container format %d, block codec %d)\n"
-               "License: %s (see LICENSE and NOTICE)\n"
-               "Website: %s\n"
-               "Source:  %s\n",
-               CFS_TOOL_VERSION, CFS_VERSION, CPENC_VERSION,
-               CFS_TOOL_LICENSE, CFS_TOOL_WEBSITE, CFS_TOOL_SOURCE);
+        printf("cfs-tool %s (container format %d, block codec %d)\n",
+               CFS_TOOL_VERSION, CFS_VERSION, CPENC_VERSION);
+        print_legal(stdout);
         return 0;
     }
 
