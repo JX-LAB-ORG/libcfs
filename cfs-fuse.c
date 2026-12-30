@@ -247,8 +247,8 @@ static const struct fuse_operations cfs_ops = {
     .statfs   = cfs_fuse_statfs,
 };
 
-/* ── Main ──────────────────────────────────────────────────────── */
-int main(int argc, char *argv[]) {
+/* ── Entry point (also callable from cfs-tool fuse) ─────────────── */
+int cfs_fuse_main(int argc, char *argv[]) {
 
     if (argc < 2) {
         fprintf(stderr, "Usage: %s [options] <cfs_file> <mount_point>\n", argv[0]);

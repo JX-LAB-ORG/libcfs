@@ -107,12 +107,18 @@ cfs_block_hook.so: cfs_block_hook.c cfs.o cfs_flash.o cfs_part.o cfs_dedup.o ../
 HAS_OPENSSL := $(shell printf '#include <openssl/evp.h>\nint main(void){return 0;}\n' | \
 	cc -x c - -lcrypto -o /dev/null >/dev/null 2>&1 && echo yes)
 
-# cfs-fuse needs libfuse3 (apk add fuse3-dev); built only where available
+# FUSE needs libfuse3 (apk add fuse3-dev); built only where available.
 HAS_FUSE := $(shell pkg-config --exists fuse3 2>/dev/null && echo yes)
+FUSE_CFLAGS := $(shell pkg-config --cflags fuse3 2>/dev/null)
+FUSE_LIBS := $(shell pkg-config --libs fuse3 2>/dev/null)
 ifeq ($(HAS_FUSE),yes)
 all: cfs-fuse
-cfs-fuse: cfs-fuse.c cfs.o cfs_flash.o cfs_part.o cfs_dedup.o ../libcpool/cpenc.o
-	cc $(CFLAGS) $(shell pkg-config --cflags fuse3) cfs-fuse.c cfs.o cfs_flash.o cfs_part.o cfs_dedup.o ../libcpool/cpenc.o $(shell pkg-config --libs fuse3) -lm -o cfs-fuse
+cfs-fuse: cfs-fuse.c cfs-fuse-main.c cfs.o cfs_flash.o cfs_part.o cfs_dedup.o ../libcpool/cpenc.o
+	cc $(CFLAGS) $(FUSE_CFLAGS) cfs-fuse-main.c cfs-fuse.c cfs.o cfs_flash.o cfs_part.o cfs_dedup.o ../libcpool/cpenc.o $(FUSE_LIBS) -lm -o cfs-fuse
+
+# Same tool, with the FUSE implementation linked in as `cfs-tool fuse`.
+cfs-tool-fuse: cfs-tool.c cfs-fuse.c cfs.o cfs_flash.o cfs_part.o cfs_dedup.o cfs_verify.o cfs_mkfs_fat32.o cfs_fat.o cfs_mkfs_exfat.o cfs_mkfs_ext4.c cfs_mkfs_swap.c cfs_ext4_install.o cfs_iso9660.o ../libcpool/cpenc.o
+	cc $(CFLAGS) -DCFS_WITH_FUSE $(FUSE_CFLAGS) cfs-tool.c cfs-fuse.c cfs.o cfs_flash.o cfs_part.o cfs_dedup.o cfs_verify.o cfs_mkfs_fat32.o cfs_fat.o cfs_mkfs_exfat.o cfs_mkfs_ext4.c cfs_mkfs_swap.c cfs_ext4_install.o cfs_iso9660.o ../libcpool/cpenc.o $(FUSE_LIBS) -lm -o cfs-tool-fuse
 endif
 
 # Partition-layer regressions.  The block-hook case re-executes the test under
@@ -292,7 +298,7 @@ fuzz:
 	sh test/fuzz.sh $(SECS)
 
 clean:
-	rm -f $(OBJS) cfs_seal.o cfs_preload.o cfs_preload.so cfs-tool cfs_block_hook.so cfs-fuse
+	rm -f $(OBJS) cfs_seal.o cfs_preload.o cfs_preload.so cfs-tool cfs-tool-fuse cfs_block_hook.so cfs-fuse
 	rm -f test/iso_mk.o test/ext2_read.o test/vblk_probe test/iso_gen
 	rm -f test/cfs_regress_test test/cfs_fixA_test test/cfs_crash_test test/cfs_part_fix_test test/cfs_test test/cfs_rw_test test/cfs_dir_test test/cfs_new_test test/cfs_compact_test test/cfs_block_test test/cfs_block_trace_test test/cfs_part_test test/cfs_stress_test test/vblk_probe
 	rm -f test/cfs_iso_rr_test test/cfs_install_test test/cfs_el_torito_test test/cfs_fat_test test/cfs_uefi_install_test

@@ -11,6 +11,10 @@
 #include <sys/stat.h>
 #include <unistd.h>
 
+#ifdef CFS_WITH_FUSE
+int cfs_fuse_main(int argc, char *argv[]);
+#endif
+
 /* Container paths are stored without a leading slash — the FUSE layer strips
  * it on the way in — but on the command line everyone types one.  ls already
  * accepted both, which made the other commands silently not finding
@@ -44,6 +48,9 @@ static void usage(const char *prog) {    FILE *f = usage_fp ? usage_fp : stderr;
         "\n"
         "Commands:\n"
         "  mount  <cfs>        [mount_pt]   Mount .cfs and spawn shell\n"
+#ifdef CFS_WITH_FUSE
+        "  fuse   <cfs>        [mount_pt]   Mount .cfs through FUSE (libfuse3)\n"
+#endif
         "  pack   <dir>        <out.cfs>    Pack directory into .cfs [--raw]\n"
         "  unpack <cfs>        <path> <out> Extract one file from .cfs\n"
         "  mkfs   <type> <size> <cfs> [-p <n>] [-g] [--disk ssd|hdd|usb|sd]\n"
@@ -581,6 +588,22 @@ int main(int argc, char *argv[]) {
                CFS_TOOL_VERSION, CFS_VERSION, CPENC_VERSION);
         print_legal(stdout);
         return 0;
+    }
+
+    if (!strcmp(cmd, "fuse")) {
+#ifdef CFS_WITH_FUSE
+        if (argc < 3) { usage(argv[0]); return 1; }
+        char **fargv = malloc((size_t)argc * sizeof(*fargv));
+        if (!fargv) { perror("malloc"); return 1; }
+        fargv[0] = argv[0];
+        for (int i = 2; i < argc; i++) fargv[i - 1] = argv[i];
+        int rc = cfs_fuse_main(argc - 1, fargv);
+        free(fargv);
+        return rc;
+#else
+        fprintf(stderr, "cfs-tool: FUSE support is not built into this binary\n");
+        return 1;
+#endif
     }
 
     if (!strcmp(cmd, "pack")) {

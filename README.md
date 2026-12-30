@@ -105,6 +105,7 @@ This section matters more than the one above:
 git clone https://github.com/JX-LAB-ORG/cpenc ../libcpool   # the CPEnc codec
 make -C ../libcpool
 make                       # cfs-tool / cfs-fuse / cfs_block_hook.so / cfs_preload.so
+make cfs-tool-fuse         # cfs-tool with the in-process `fuse` subcommand (libfuse3)
 ```
 
 aarch64 builds with `-march=armv8-a+simd`; x86-64 defaults to
@@ -157,6 +158,7 @@ Supported: `ext4 | fat32 | exfat | swap`; `-p <n>` puts it in a partition,
 ```sh
 # 1. FUSE (standard kernel support, no module to write)
 ./cfs-fuse disk.cfs /mnt/cfs
+./cfs-tool fuse disk.cfs /mnt/cfs   # same implementation, built into cfs-tool
 
 # 2. LD_PRELOAD: turn one process's /dev/vda into the container's @block
 LD_PRELOAD=./cfs_block_hook.so CFS_BLOCK_FILE=disk.cfs CFS_BLOCK_DEV=/dev/vda \

@@ -1,6 +1,7 @@
 *.o
 *.so
 cfs-tool
+cfs-tool-fuse
 cfs-fuse
 test/cfs_test
 test/cfs_rw_test
