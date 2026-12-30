@@ -127,6 +127,7 @@ environment variable). What follows is the short version.
 ./cfs-tool cat out.cfs /file.txt           # read out (leading slash optional)
 ./cfs-tool verify out.cfs --deep           # self-check
 ./cfs-tool --help                          # every command
+./cfs-tool --version                       # tool, container and codec versions
 
 # Deduplication happens on the write path (files >= 1KB); no maintenance
 # command is needed.  `cfs-tool dedup` remains for containers written
