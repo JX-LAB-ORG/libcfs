@@ -2,6 +2,8 @@
 
 ![license](https://img.shields.io/badge/license-GPL--3.0--only-blue)
 
+[Website](https://jing-xiu.net) · [Source](https://github.com/JX-LAB-ORG/libcfs)
+
 > One file holding a whole filesystem or disk image: compressed, deduplicated,
 > mountable, and with a security boundary around whatever runs inside it.
 
@@ -127,7 +129,7 @@ environment variable). What follows is the short version.
 ./cfs-tool cat out.cfs /file.txt           # read out (leading slash optional)
 ./cfs-tool verify out.cfs --deep           # self-check
 ./cfs-tool --help                          # every command
-./cfs-tool --version                       # tool, container and codec versions
+./cfs-tool --version                       # versions, license, website and source links
 
 # Deduplication happens on the write path (files >= 1KB); no maintenance
 # command is needed.  `cfs-tool dedup` remains for containers written

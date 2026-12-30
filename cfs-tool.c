@@ -21,6 +21,9 @@ static const char *cpath(const char *p) {
 }
 
 static FILE *usage_fp = NULL;
+#define CFS_TOOL_LICENSE  "GPL-3.0-only"
+#define CFS_TOOL_WEBSITE  "https://jing-xiu.net"
+#define CFS_TOOL_SOURCE   "https://github.com/JX-LAB-ORG/libcfs"
 static void usage(const char *prog) {    FILE *f = usage_fp ? usage_fp : stderr; fprintf(f,
         "Usage: %s <command> [args...]\n"
         "       %s --help | --version\n"
@@ -104,7 +107,10 @@ static void usage(const char *prog) {    FILE *f = usage_fp ? usage_fp : stderr;
         "                                  medium)\n"
         "  flash bad <cfs> <tag> [--list] [--mark N|--clear N]\n"
         "                                  Count/list/mark bad erase blocks\n"
-        "\n",
+        "\n"
+        "License: " CFS_TOOL_LICENSE " (see LICENSE and NOTICE)\n"
+        "Website: " CFS_TOOL_WEBSITE "\n"
+        "Source:  " CFS_TOOL_SOURCE "\n",
         prog, prog);
 }
 
@@ -559,8 +565,12 @@ int main(int argc, char *argv[]) {
         return 0;
     }
     if (!strcmp(cmd, "--version") || !strcmp(cmd, "-V")) {
-        printf("cfs-tool %s (container format %d, block codec %d)\n",
-               CFS_TOOL_VERSION, CFS_VERSION, CPENC_VERSION);
+        printf("cfs-tool %s (container format %d, block codec %d)\n"
+               "License: %s (see LICENSE and NOTICE)\n"
+               "Website: %s\n"
+               "Source:  %s\n",
+               CFS_TOOL_VERSION, CFS_VERSION, CPENC_VERSION,
+               CFS_TOOL_LICENSE, CFS_TOOL_WEBSITE, CFS_TOOL_SOURCE);
         return 0;
     }
 
