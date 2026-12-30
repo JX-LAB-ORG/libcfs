@@ -39,7 +39,7 @@ extern "C" {
  * "SK" is what plan §4 calls the password-derived KEK.  The plan also names
  * HKDF(DEK, salt, "cfs9:kek"); that subkey is derived and exported here but
  * is not on the S0/S1 data path — it is the re-wrap target for the keystore
- * layer (§4 "换口令 = 重包 DEK", which needs nothing but SK).
+ * layer (§4 "change passphrase = re-wrap DEK", which needs nothing but SK).
  *
  * Certificate mode: the 64-byte wrapped_start is still an AEAD box under a
  * per-container random SK, because 64 bytes cannot hold an RSA-OAEP or
