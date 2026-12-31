@@ -2,6 +2,8 @@
 
 ![license](https://img.shields.io/badge/license-GPL--3.0--only-blue)
 
+[![DOI](https://zenodo.org/badge/DOI/10.5281/zenodo.25823257.svg)](https://doi.org/10.5281/zenodo.25823257)
+
 [Website](https://jing-xiu.net) · [Source](https://github.com/JX-LAB-ORG/libcfs)
 
 > One file holding a whole filesystem or disk image: compressed, deduplicated,
