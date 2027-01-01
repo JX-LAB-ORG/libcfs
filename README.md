@@ -101,11 +101,43 @@ This section matters more than the one above:
 - **`verify` only detects; it does not repair.** It can say which field of
   which inode is wrong, but it will not change it.
 
-## Building
+## Dependencies
+
+libcfs is **not self-contained**: it requires the sibling project
+[cpenc](https://github.com/JX-LAB-ORG/cpenc) as its compression/decompression
+core. Every container block is a CPEnc stream, so `cfs-tool`, `cfs-fuse`,
+`cfs_block_hook.so`, `cfs_preload.so` and the test binaries all include
+`cpenc.h` and link `cpenc.o` from the sibling directory `../libcpool`.
+
+The build expects the cpenc checkout at `../libcpool`:
 
 ```sh
-git clone https://github.com/JX-LAB-ORG/cpenc ../libcpool   # the CPEnc codec
+git clone https://github.com/JX-LAB-ORG/cpenc ../libcpool
 make -C ../libcpool
+```
+
+If cpenc is already checked out elsewhere, either move it next to libcfs as
+`libcpool`, or link it:
+
+```sh
+ln -s /path/to/cpenc ../libcpool
+```
+
+The libcfs Makefile has a convenience rule that runs `make -C ../libcpool`
+for a missing `../libcpool/cpenc.o`, but the cpenc sources (and `cpenc.h`)
+must exist at that path first. Without them the build stops at the first
+`../libcpool/cpenc.h: No such file or directory` or
+`No rule to make target '../libcpool/cpenc.o'` error.
+
+libcfs itself links only libc, libm and libdl; libfuse3 is needed only for the
+optional `cfs-tool-fuse` target.
+
+## Building
+
+With the sibling cpenc checkout prepared as described in
+[Dependencies](#dependencies):
+
+```sh
 make                       # cfs-tool / cfs-fuse / cfs_block_hook.so / cfs_preload.so
 make cfs-tool-fuse         # cfs-tool with the in-process `fuse` subcommand (libfuse3)
 ```
