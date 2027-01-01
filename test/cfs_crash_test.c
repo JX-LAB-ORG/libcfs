@@ -33,7 +33,7 @@
 #include "../cfs.h"
 #include "../cfs_format.h"
 #include "../cfs_dedup.h"       /* CFS_CDC_MIN */
-#include "../libcpool/cpenc.h"  /* raw-block construction for the v2 fixture */
+#include "cpenc.h"  /* raw-block construction for the v2 fixture */
 
 static int failures = 0;
 #define CHECK(cond, msg) do { \

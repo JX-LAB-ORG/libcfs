@@ -3,7 +3,7 @@
 #include "cfs_part.h"            /* table geometry: 1MiB start, GPT last usable */
 #include "cfs_iso9660.h"         /* the ISO volume date, for a reproducible install */
 #include "cfs_format.h"          /* CFS_VERSION: the on-disk container format */
-#include "../libcpool/cpenc.h"   /* CPENC_VERSION, for --version */
+#include "cpenc.h"   /* CPENC_VERSION, for --version */
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -303,7 +303,11 @@ static int esp_walk(CfsFat *f, const char *dir, EspEnt **arr, int *n, int *cap) 
     for (int i = 0; i < k; i++) {
         if (!strcmp(ents[i].name, ".") || !strcmp(ents[i].name, "..")) continue;
         char p[768];
-        snprintf(p, sizeof p, "%s/%s", dir, ents[i].name);
+        size_t dl = strlen(dir), nl = strlen(ents[i].name);
+        if (dl + 1 + nl >= sizeof(p)) return -1;
+        memcpy(p, dir, dl);
+        p[dl] = '/';
+        memcpy(p + dl + 1, ents[i].name, nl + 1);
         if (*n == *cap) {
             int nc = *cap ? *cap * 2 : 32;
             EspEnt *na = realloc(*arr, (size_t)nc * sizeof(*na));
@@ -540,7 +544,7 @@ static int pack_dir(CFS *c, const char *dir, const char *prefix) {
         if (prefix[0])
             snprintf(vpath, sizeof(vpath), "%s/%s", prefix, line);
         else
-            strncpy(vpath, line, sizeof(vpath) - 1);
+            snprintf(vpath, sizeof(vpath), "%s", line);
 
         struct stat st;
         if (lstat(local, &st) != 0) { fprintf(stderr, "skip %s\n", local); continue; }

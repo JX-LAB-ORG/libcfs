@@ -1,6 +1,6 @@
 #define _GNU_SOURCE
 #include "cfs_internal.h"
-#include "../libcpool/cpenc.h"
+#include "cpenc.h"
 #include <stdlib.h>
 #include <string.h>
 #include <stdio.h>

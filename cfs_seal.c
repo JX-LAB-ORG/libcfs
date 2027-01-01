@@ -24,9 +24,12 @@
 #include <openssl/evp.h>
 #include <openssl/kdf.h>
 #include <openssl/params.h>
+#include <openssl/opensslv.h>
 #include <openssl/pem.h>
 #include <openssl/rsa.h>
+#if OPENSSL_VERSION_NUMBER >= 0x30500000L
 #include <openssl/thread.h>
+#endif
 #include <openssl/x509.h>
 
 /* ─── serialized header offsets (documented in cfs_seal.h) ─────────────── */
@@ -123,9 +126,11 @@ void cfs_seal_kdf_defaults(CfsSealKdfParams *p) {
 static void seal_pool_init(void) {
     static int done;
     if (done) return;
+#if OPENSSL_VERSION_NUMBER >= 0x30500000L
     uint64_t want = 8;
     if (OSSL_get_max_threads(NULL) < want)
         (void)OSSL_set_max_threads(NULL, want);
+#endif
     done = 1;
 }
 

@@ -132,7 +132,7 @@ static int dir_walk(WalkCtx *w, uint32_t ino, const char *path) {
                     if (get_inode(w, de->inode, &cin)) return -1;
                     E2Entry e;
                     memset(&e, 0, sizeof(e));
-                    strncpy(e.path, full, sizeof(e.path) - 1);
+                    snprintf(e.path, sizeof(e.path), "%s", full);
                     e.is_dir = (cin.i_mode & 0xF000) == 0x4000 ? 1 : 0;
                     e.mode = cin.i_mode;
                     e.uid = (uint32_t)cin.i_uid_lo |

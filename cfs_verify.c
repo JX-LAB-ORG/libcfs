@@ -18,7 +18,7 @@
 #define _GNU_SOURCE
 #include "cfs.h"
 #include "cfs_dedup.h"          /* pulls cfs_format.h: modes, block layout */
-#include "../libcpool/cpenc.h"  /* the same codec cfs.c decodes blocks with */
+#include "cpenc.h"  /* the same codec cfs.c decodes blocks with */
 #include <stdarg.h>
 #include <stdio.h>
 #include <stdlib.h>

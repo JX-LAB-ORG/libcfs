@@ -2,7 +2,7 @@
 #include "scratch.h"
 #include "../cfs_format.h"
 #include "../cfs_internal.h"
-#include "../libcpool/cpenc.h"
+#include "cpenc.h"
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -199,7 +199,7 @@ static void test_raw_mode(void) {
     unlink(PATH);
 }
 
-#include "../libcpool/cpenc.h"
+#include "cpenc.h"
 
 /* CPEnc regression guards for the three bugs found during block-layer work:
  * LUT batch-decode bit drift, freq256 tail clobber (n%4 != 0), and

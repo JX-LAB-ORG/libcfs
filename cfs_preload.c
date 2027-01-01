@@ -31,6 +31,18 @@ extern char **environ;
 #include <limits.h>
 #include <time.h>
 
+/* glibc marks several intercepted libc parameters nonnull; checking them is
+ * still defensive here, but GCC warns on a direct comparison.  Route the
+ * check through a helper without that attribute. */
+static __attribute__((noinline)) int ptr_is_null(const void *p) { return p == NULL; }
+
+static void copy_path(char *dst, size_t cap, const char *src) {
+    size_t n = strlen(src);
+    if (n >= cap) n = cap - 1;
+    memcpy(dst, src, n);
+    dst[n] = 0;
+}
+
 /* Inode mode constants (from cfs_format.h, replicated for standalone build).
  * CFS_MODE_DEDUP is deliberately absent: a dedup entry is not something this
  * layer serves, and it must fall through to the ordinary-file path rather
@@ -247,10 +259,15 @@ static void cfs_mkdir_p(const char *mount, const char *prefix) {
     if (n < 0) return;
     for (int i = 0; i < n; i++) {
         char full[512];
-        if (prefix[0])
-            snprintf(full, sizeof(full), "%s/%s", prefix, ents[i].name);
-        else
-            strncpy(full, ents[i].name, sizeof(full)-1), full[sizeof(full)-1]=0;
+        size_t plen = strlen(prefix), nlen = strlen(ents[i].name);
+        if ((plen ? plen + 1 : 0) + nlen >= sizeof(full)) continue;
+        if (plen) {
+            memcpy(full, prefix, plen);
+            full[plen] = '/';
+            memcpy(full + plen + 1, ents[i].name, nlen + 1);
+        } else {
+            memcpy(full, ents[i].name, nlen + 1);
+        }
         if (ents[i].is_dir) {
             /* Create real directory */
             char real[1024];
@@ -419,7 +436,7 @@ int open(const char *p, int flags, ...) {
     vfds[fd].size     = sz;
     vfds[fd].capacity = cap;
     vfds[fd].pos      = (flags & O_APPEND) ? (off_t)sz : 0;
-    strncpy(vfds[fd].path, rel, 255); vfds[fd].path[255] = 0;
+    copy_path(vfds[fd].path, sizeof(vfds[fd].path), rel);
     PDBG("open rel=%s fd=%d flags=%x\n", rel, fd, flags);
     return fd;
 }
@@ -489,7 +506,7 @@ FILE *fopen(const char *path, const char *mode) {
 FILE *fopen64(const char *path, const char *mode) { return fopen(path, mode); }
 
 int fclose(FILE *fp) {
-    if (!fp) return 0;
+    if (ptr_is_null(fp)) return 0;
     for (int i = 0; i < MAX_FMEM; i++) {
         if (fmem_tab[i].fp == fp) {
             void *old_buf = fmem_tab[i].buf;
@@ -510,7 +527,7 @@ int fclose(FILE *fp) {
 /* fileno — fmemopen has no real fd (returns -1). Provide a synthetic
  * vfd so that fstat() and other fd-based calls work on cfs-backed FILEs. */
 int fileno(FILE *fp) {
-    if (!fp) { errno = EBADF; return -1; }
+    if (ptr_is_null(fp)) { errno = EBADF; return -1; }
     for (int i = 0; i < MAX_FMEM; i++) {
         if (fmem_tab[i].fp == fp && fmem_tab[i].buf) {
             /* Reuse existing vfd for this buffer if any */
@@ -907,7 +924,7 @@ static void my_dir_unreg(my_DIR *d) {
  * the constructor stopped pre-creating every directory. */
 int chdir(const char *p) {
     char rel[256];
-    if (p) resolve(p, rel, sizeof rel);
+    if (!ptr_is_null(p)) resolve(p, rel, sizeof rel);
     LOAD(_chdir, "chdir");
     return _chdir ? _chdir(p) : -1;
 }
@@ -930,7 +947,7 @@ DIR *opendir(const char *name) {
 }
 
 int closedir(DIR *dirp) {
-    if (!dirp) return 0;
+    if (ptr_is_null(dirp)) return 0;
     if (!my_dir_p(dirp)) {
         LOAD(_cd, "closedir");
         return _cd(dirp);
@@ -941,7 +958,7 @@ int closedir(DIR *dirp) {
 }
 
 struct dirent *readdir(DIR *dirp) {
-    if (!dirp) return NULL;
+    if (ptr_is_null(dirp)) return NULL;
     if (!my_dir_p(dirp)) {
         LOAD(_rd, "readdir");
         return _rd(dirp);
@@ -1321,7 +1338,7 @@ int utimes(const char *p, const struct timeval tv[2]) {
 int statfs(const char *p, struct statfs *s) {
     char rel[256];
     if (resolve(p, rel, sizeof(rel))) {
-        if (!s) { errno = EFAULT; return -1; }
+        if (ptr_is_null(s)) { errno = EFAULT; return -1; }
         memset(s, 0, sizeof(*s));
         s->f_type    = 0xEF53;        /* EXT4_SUPER_MAGIC */
         s->f_bsize   = 4096;

@@ -138,8 +138,15 @@ must exist at that path first. Without them the build stops at the first
 `../libcpool/cpenc.h: No such file or directory` or
 `No rule to make target '../libcpool/cpenc.o'` error.
 
+The Makefile uses `../libcpool` by default, auto-detects a plain sibling
+checkout named `../cpenc`, and accepts `CPENC_DIR=/path/to/cpenc` as an
+override.
+
 libcfs itself links only libc, libm and libdl; libfuse3 is needed only for the
-optional `cfs-tool-fuse` target.
+optional `cfs-tool-fuse` target. `make test` runs the optional `cfs_seal_test`
+when OpenSSL 3.5+ development headers and libcrypto (Argon2id KDF) are
+available; on older OpenSSL (e.g. 3.0) or without libssl-dev it is skipped
+automatically.
 
 ## Building
 

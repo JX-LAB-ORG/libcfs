@@ -250,7 +250,7 @@ int main(int argc, char **argv) {
     char dir[600];
     snprintf(dir, sizeof dir, "%s/%s", scratch_dir(), "cfs_block_trace.XXXXXX");
     if (!mkdtemp(dir)) { fprintf(stderr, "mkdtemp: %s\n", strerror(errno)); return 1; }
-    char cont[512], dig[512], tr[512], tr2[512];
+    char cont[1024], dig[1024], tr[1024], tr2[1024];
     snprintf(cont, sizeof cont, "%s/disk.cfs", dir);
     snprintf(dig,  sizeof dig,  "%s/digest",   dir);
     snprintf(tr,   sizeof tr,   "%s/trace.log", dir);
