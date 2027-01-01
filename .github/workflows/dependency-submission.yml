@@ -1,0 +1,62 @@
+name: Dependency graph (cpenc)
+
+on:
+  push:
+    branches: [master]
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+jobs:
+  submit-cpenc-dependency:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Submit cpenc dependency snapshot
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -eu
+          tag=$(git ls-remote --tags --refs https://github.com/JX-LAB-ORG/cpenc.git \
+            | sed 's#.*refs/tags/##' | sort -V | tail -n 1)
+          [ -n "$tag" ] || tag=v11.0.1
+          purl="pkg:github/JX-LAB-ORG/cpenc@${tag}"
+          scanned=$(date -u +%Y-%m-%dT%H:%M:%SZ)
+          jq -n \
+            --arg sha "$GITHUB_SHA" \
+            --arg ref "$GITHUB_REF" \
+            --arg scanned "$scanned" \
+            --arg purl "$purl" \
+            '{
+              version: 0,
+              sha: $sha,
+              ref: $ref,
+              scanned: $scanned,
+              detector: {
+                name: "libcfs-cpenc-dependency",
+                version: "1.0.0",
+                url: "https://github.com/JX-LAB-ORG/libcfs"
+              },
+              job: { correlator: "github-actions", id: "cpenc-dependency" },
+              manifests: {
+                "Makefile": {
+                  name: "Makefile",
+                  file: { source_location: "Makefile" },
+                  resolved: {
+                    ($purl): {
+                      package_url: $purl,
+                      relationship: "direct",
+                      scope: "runtime",
+                      dependencies: []
+                    }
+                  }
+                }
+              }
+            }' > snapshot.json
+          curl -fsSL -X POST \
+            -H "Accept: application/vnd.github+json" \
+            -H "Authorization: Bearer ${GH_TOKEN}" \
+            -H "Content-Type: application/json" \
+            -H "X-GitHub-Api-Version: 2022-11-28" \
+            "https://api.github.com/repos/${GITHUB_REPOSITORY}/dependency-graph/snapshots" \
+            --data-binary @snapshot.json
