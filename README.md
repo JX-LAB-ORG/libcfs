@@ -116,8 +116,17 @@ git clone https://github.com/JX-LAB-ORG/cpenc ../libcpool
 make -C ../libcpool
 ```
 
-If cpenc is already checked out elsewhere, either move it next to libcfs as
-`libcpool`, or link it:
+`scripts/setup-cpenc.sh` automates the alignment: it accepts an existing
+checkout, automatically links `../cpenc` if present, or clones the upstream
+repository into `../libcpool` when no checkout is found:
+
+```sh
+./scripts/setup-cpenc.sh                    # align or clone
+./scripts/setup-cpenc.sh --build            # align and build cpenc
+./scripts/setup-cpenc.sh /path/to/cpenc     # align a specific checkout
+```
+
+Or do it manually with a symlink:
 
 ```sh
 ln -s /path/to/cpenc ../libcpool
