@@ -31,18 +31,53 @@ ck "$(./test/vblk_probe /dev/vda1 rdev)" "252:1" "part1 rdev"
 ck "$(./test/vblk_probe /dev/vda2 rdev)" "252:2" "part2 rdev"
 ck "$(./test/vblk_probe /dev/vda ssz)" "512" "ssz 512"
 
-# A zero-length readlink buffer is EINVAL, and a dup2 target the fd table
-# cannot hold (below its slot floor or past the array) is EBADF; both used to
-# underflow/overflow inside the hook.
+# A zero-length readlink buffer is EINVAL.
 ck "$(./test/vblk_probe /dev/vda readlink0)" "-1:22" "readlink(bufsiz=0) is EINVAL"
-ck "$(./test/vblk_probe /dev/vda dup2 17)" "-1:9" "dup2 past the fd table is EBADF"
-ck "$(./test/vblk_probe /dev/vda dup2 100000)" "-1:9" "dup2 far past the table is EBADF"
+
+# Virtual fds are backed by real kernel placeholders.  dup2 must work on any
+# valid target number; only a number past RLIMIT_NOFILE is EBADF.  Real fds
+# must never be intercepted, and closing a virtual fd must free its slot.
+ck "$(./test/vblk_probe /dev/vda dup2 17)" "ok" "virtual dup2 to 17 succeeds and reads the device"
+ck "$(./test/vblk_probe /dev/vda dup2 20)" "ok" "virtual dup2 to 20 succeeds and reads the device"
+ck "$( (ulimit -n 1024 2>/dev/null; ./test/vblk_probe /dev/vda dup2 100000) )" "fail:9" "dup2 far beyond RLIMIT_NOFILE is EBADF"
+for t in 0 1 2 20; do
+    ck "$(./test/vblk_probe /dev/vda dup2v $t)" "ok" "virtual dup2 onto $t and restore"
+done
+ck "$(./test/vblk_probe /dev/vda realdup2)" "ok" "normal dup2(real, 0/1/2/20) is not intercepted"
+ck "$(./test/vblk_probe /dev/vda fdcollide)" "ok" "real fds 10..15 are not intercepted; virtual slot replaced cleanly"
+ck "$(./test/vblk_probe /dev/vda reuse)" "ok" "close(virtual fd) releases its real placeholder"
+ck "$(./test/vblk_probe /dev/vda fcntl_dup 0)" "ok" "fcntl F_DUPFD duplicates the device"
+ck "$(./test/vblk_probe /dev/vda fcntl_dup 1)" "ok" "fcntl F_DUPFD_CLOEXEC duplicates the device with CLOEXEC"
+ck "$(./test/vblk_probe /dev/vda fcntl_dup 2)" "ok" "fcntl F_GETFD/F_SETFD tracks FD_CLOEXEC"
+
+# Modern glibc stat entry points (and normal files still delegate).
+ck "$(./test/vblk_probe /dev/vda stat64)" "67108864" "stat64 whole disk size"
+ck "$(./test/vblk_probe /dev/vda fstat64)" "67108864" "fstat64 whole disk size"
+ck "$(./test/vblk_probe /dev/vda fstatat)" "67108864" "fstatat whole disk size"
+ck "$(./test/vblk_probe /dev/vda fstatat64)" "67108864" "fstatat64 whole disk size"
+ck "$(./test/vblk_probe /dev/vda fstatatrel)" "67108864" "fstatat relative to /dev dirfd"
+ck "$(./test/vblk_probe /dev/vda openatrel)" "ok" "openat relative to /dev dirfd opens the device"
+printf hello > "$T/plain.txt"
+ck "$(./test/vblk_probe /dev/vda stat64path "$T/plain.txt")" "5" "stat64 normal file still works"
+ck "$(./test/vblk_probe /dev/vda statpath "$T/plain.txt")" "5" "stat normal file still works"
+ck "$(./test/vblk_probe /dev/vda fstatatpath "$T/plain.txt")" "5" "fstatat normal file still works"
+
+# Debug output is opt-in (CFS_BLOCK_DEBUG=1), silent by default.
+./test/vblk_probe /dev/vda read 0 16 >/dev/null 2>"$T/dbg0.err"
+if [ -s "$T/dbg0.err" ]; then dbg0=nonempty; else dbg0=empty; fi
+ck "$dbg0" "empty" "hook is silent on stderr by default"
+CFS_BLOCK_DEBUG=1 ./test/vblk_probe /dev/vda read 0 16 >/dev/null 2>"$T/dbg1.err"
+if LD_PRELOAD= grep -q '^\[cfs-block\]' "$T/dbg1.err"; then dbg1=yes; else dbg1=no; fi
+ck "$dbg1" "yes" "CFS_BLOCK_DEBUG=1 enables debug output"
 
 # QEMU's block layer uses preadv/pwritev and takes an OFD image lock; scalar
 # pread/pwrite alone passed tests while every QEMU request failed.
 ck "$(./test/vblk_probe /dev/vda preadv 0 64)" "$(./test/vblk_probe /dev/vda read 0 64)" "preadv matches pread"
 ck "$(./test/vblk_probe /dev/vda pwritev 0 64)" "ok" "pwritev round-trip"
 ck "$(./test/vblk_probe /dev/vda lock)" "ok:unlocked:0:0:0" "OFD write lock granted, F_GETLK says unlocked"
+
+# Concurrent preadv/pwritev from pthreads must not corrupt shared state.
+ck "$(./test/vblk_probe /dev/vda mt 8 64)" "ok" "concurrent preadv/pwritev across 8 threads keeps data intact"
 
 ck "$(./test/vblk_probe /dev/vda read 510 2)" "55aa" "MBR signature"
 ck "$(./test/vblk_probe /dev/vda1 read 1080 2)" "53ef" "ext4 magic @ part1+1024+56"

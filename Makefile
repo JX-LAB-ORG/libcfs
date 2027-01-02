@@ -103,7 +103,7 @@ cfs-tool: cfs-tool.c cfs.o cfs_flash.o cfs_part.o cfs_dedup.o cfs_verify.o cfs_m
 	cc $(CFLAGS) cfs-tool.c cfs.o cfs_flash.o cfs_part.o cfs_dedup.o cfs_verify.o cfs_mkfs_fat32.o cfs_fat.o cfs_mkfs_exfat.o cfs_mkfs_ext4.o cfs_mkfs_swap.c cfs_ext4_install.o cfs_iso9660.o $(CPENC_DIR)/cpenc.o -lm -o cfs-tool
 
 cfs_block_hook.so: cfs_block_hook.c cfs.o cfs_flash.o cfs_part.o cfs_dedup.o $(CPENC_DIR)/cpenc.o cfs.h cfs_format.h cfs_part.h cfs_dedup.h
-	cc $(CFLAGS) -fPIC cfs_block_hook.c cfs.o cfs_flash.o cfs_part.o cfs_dedup.o $(CPENC_DIR)/cpenc.o -shared -ldl -lm -o cfs_block_hook.so
+	cc $(CFLAGS) -fPIC cfs_block_hook.c cfs.o cfs_flash.o cfs_part.o cfs_dedup.o $(CPENC_DIR)/cpenc.o -shared -ldl -lm -pthread -o cfs_block_hook.so
 
 # The seal test needs OpenSSL 3.5+ headers and libcrypto (Argon2id KDF).
 # Older OpenSSL (for example 3.0) or a host without libssl-dev lacks the
@@ -308,7 +308,7 @@ testall: test cfs-tool cfs_preload.so cfs_block_hook.so
 	chmod +x test/cfs_exfat_fsck_test.sh
 	./test/cfs_exfat_fsck_test.sh
 	@echo "=== block hook test ==="
-	cc $(CFLAGS) test/vblk_probe.c -o test/vblk_probe
+	cc $(CFLAGS) test/vblk_probe.c -pthread -o test/vblk_probe
 	chmod +x test/cfs_block_hook_test.sh
 	./test/cfs_block_hook_test.sh
 	@echo "Tests: $(shell make test 2>&1 | grep '=== 0 failures ===' | wc -l) suites passed"
