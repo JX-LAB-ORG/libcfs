@@ -2,7 +2,7 @@
 
 ![license](https://img.shields.io/badge/license-GPL--3.0--only-blue)
 
-[![DOI](https://zenodo.org/badge/DOI/10.5281/zenodo.25823257.svg)](https://doi.org/10.5281/zenodo.25823257)
+[![DOI](https://zenodo.org/badge/DOI/10.5281/zenodo.25899792.svg)](https://doi.org/10.5281/zenodo.25899792)
 
 [Website](https://jing-xiu.net) · [Source](https://github.com/JX-LAB-ORG/libcfs)
 
